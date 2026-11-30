@@ -218,11 +218,17 @@ def listen(seconds: float = 8.0, model: str = "tiny") -> dict:
 
 
 def watch_screen(seconds: float = 6.0, frames: int = 4) -> dict:
-    """Sample the live screen while a video plays; OCR + Mirage each frame."""
+    """Sample the live screen while a video plays and OCR each frame.
+
+    OCR only: the frames are pixels of a video, where the accessibility tree
+    has nothing to say, so text on screen (captions, titles, on-screen UI) is
+    the useful signal. The old Mirage pass added a second model for the same
+    bytes and is gone; the small local model reads the fused UI state through
+    vision.explain when a caller wants prose.
+    """
     import cv2
     import numpy as np
     from mss import mss
-    from . import vision
     from .ocr import Ocr
 
     work = Path(tempfile.mkdtemp(prefix="smartcomp-watch-"))
@@ -237,15 +243,7 @@ def watch_screen(seconds: float = 6.0, frames: int = 4) -> dict:
                 small = cv2.resize(img, None, fx=0.5, fy=0.5,
                                    interpolation=cv2.INTER_AREA)
                 lines = [ln.text for ln in ocr.read(small) if ln.text]
-                path = work / f"f{i}.png"
-                cv2.imwrite(str(path), small)
-                mir = vision.describe(str(path))
-                out.append({"frame": i,
-                            "ocr": lines[:8],
-                            "mirage_text": (mir.get("lines") or [])[:8] if mir.get("ok") else [],
-                            "scene": mir.get("scene"),
-                            "decider": vision.decide(" ".join(lines),
-                                                     mir.get("lines") or [])})
+                out.append({"frame": i, "ocr": lines[:8]})
                 if i + 1 < frames:
                     time.sleep(max(0, seconds / max(1, frames)))
         return {"ok": True, "frames": out,

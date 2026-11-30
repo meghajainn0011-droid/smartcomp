@@ -11,7 +11,27 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import functools
+import threading
+
 from Xlib import X, display as xdisplay, protocol
+
+# One Display, one thread at a time. python-xlib matches a request to its
+# reply on a single socket, so the event watcher's window census and a
+# brain step's geometry lookup running concurrently can interleave and
+# block forever waiting for each other's reply. That deadlock is what wedged
+# the daemon the first time the watcher existed (2026-11-30, load 1.5, no
+# HTTP answer at all). Every public method takes this re-entrant lock.
+_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with _LOCK:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
 
 _STATE_ATOMS = {
     "maximize": ("_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"),
@@ -115,6 +135,7 @@ class Windows:
         self._d.sync()
 
     # -- queries ----------------------------------------------------------
+    @_serialized
     def list(self) -> list[dict]:
         clients = self._prop(self._root, "_NET_CLIENT_LIST") or []
         active = self._prop(self._root, "_NET_ACTIVE_WINDOW")
@@ -151,6 +172,7 @@ class Windows:
             )
         return out
 
+    @_serialized
     def find(self, needle: str) -> list[dict]:
         needle = needle.lower()
         return [
@@ -170,6 +192,7 @@ class Windows:
         raise KeyError(f"no window {window_id}")
 
     # -- actions ----------------------------------------------------------
+    @_serialized
     def activate(self, window_id: str | int) -> dict:
         wid = self._by_id(window_id)
         # 2 = source pager; timestamp 0 lets the WM use its own clock.
@@ -190,11 +213,13 @@ class Windows:
             pass
         return {"ok": True, "id": hex(wid.id)}
 
+    @_serialized
     def close(self, window_id: str | int) -> dict:
         wid = self._by_id(window_id)
         self._send(wid, "_NET_CLOSE_WINDOW", (0, 2, 0, 0, 0))
         return {"ok": True}
 
+    @_serialized
     def move_resize(self, window_id: str | int, x: int, y: int, w: int, h: int) -> dict:
         wid = self._by_id(window_id)
         # EWMH data.l[0]: gravity in the low byte, flags in bits 8-11 saying
@@ -224,6 +249,7 @@ class Windows:
         return (abs(coords.x - x) <= 40 and abs(coords.y - y) <= 40
                 and abs(geom.width - w) <= 40 and abs(geom.height - h) <= 40)
 
+    @_serialized
     def set_state(self, window_id: str | int, state: str) -> dict:
         wid = self._by_id(window_id)
         key = state.lower()

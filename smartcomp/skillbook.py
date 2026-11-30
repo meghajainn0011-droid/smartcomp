@@ -52,9 +52,9 @@ PREMADE: dict[str, dict] = {
         ],
     },
     "read-popups": {
-        "description": "Check for and report any popup/dialog on screen, with buttons to act on.",
+        "description": "Check for and report any popup/dialog on screen, with buttons to act on. Normally unnecessary: popups are pushed in the `events` block of every tool result.",
         "steps": [
-            {"tool": "popups", "args": {"report": True}},
+            {"tool": "popups", "args": {}},
         ],
     },
     "isolated-agent": {

@@ -131,6 +131,94 @@ def auto_session_enabled() -> bool:
 START_TIMEOUT = float(os.environ.get("SMARTCOMP_START_TIMEOUT", "90"))
 
 
+def env_float(name: str, default: float) -> float:
+    """Float from the environment, tolerating junk (a typo must not crash)."""
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def smartcomp_on(name: str, default: bool = True) -> bool:
+    """A boolean feature switch, off for 0/false/no."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def events_enabled() -> bool:
+    """SMARTCOMP_EVENTS=0 turns off the background watcher (battery/CPU)."""
+    return smartcomp_on("SMARTCOMP_EVENTS", True)
+
+
+# -- the brain ---------------------------------------------------------------
+# The model is loaded in-process by llama.cpp (local_llm.py). No Ollama, no
+# second daemon, no port: a 135M Q4 GGUF is 101 MB of weights and measured
+# 157 MB RSS with use_mmap=False, loading in ~0.4 s. That is what makes a
+# per-task model affordable on a 4-thread box.
+BRAIN_MODEL_PATH = Path(os.environ.get(
+    "SMARTCOMP_BRAIN_MODEL_PATH",
+    str(MODEL_DIR / "llm" / "smollm2-135m-instruct-q4_k_m.gguf")))
+# SMALL COMPANION MODELS (drop-in, same API): a 360M/0.5B/FunctionGemma GGUF
+# can be pointed at here when more RAM is acceptable; 135M is the default
+# because it is the only tier that stays under the 200 MB budget with the
+# process overhead included.
+BRAIN_CTX = env_int("SMARTCOMP_BRAIN_CTX", 512)
+BRAIN_BATCH = env_int("SMARTCOMP_BRAIN_BATCH", 8)
+BRAIN_THREADS = env_int("SMARTCOMP_BRAIN_THREADS", 2)
+BRAIN_MAX_TOKENS = env_int("SMARTCOMP_BRAIN_MAX_TOKENS", 48)
+# Drop the weights when nothing has asked for them for this long: an idle
+# daemon then costs 0 MB instead of 157 MB. 0 keeps them resident.
+BRAIN_IDLE_S = env_float("SMARTCOMP_BRAIN_IDLE", 120.0)
+# A LoRA adapter trained by training.py is loaded next to the base weights;
+# this is how "edited weights" reach the running daemon.
+BRAIN_LORA = os.environ.get("SMARTCOMP_BRAIN_LORA", "")
+# Steps a brain task may take before it stops and reports instead of looping.
+BRAIN_MAX_STEPS = env_int("SMARTCOMP_BRAIN_MAX_STEPS", 14)
+# Consecutive steps with no observable progress before the brain escalates.
+BRAIN_STALL_STEPS = env_int("SMARTCOMP_BRAIN_STALL", 3)
+
+
+def brain_enabled() -> bool:
+    return smartcomp_on("SMARTCOMP_BRAIN", True)
+
+
+def llm_enabled() -> bool:
+    """SMARTCOMP_LLM=0 keeps the reflex brain but never calls the model."""
+    return smartcomp_on("SMARTCOMP_LLM", True) and brain_enabled()
+
+
+_NATIVE_SIZE: tuple[int, int] | None = None
+
+
+def native_size() -> tuple[int, int]:
+    """The physical screen size, cached -- used by cheap AT-SPI walks.
+
+    A perception pass already knows its size; callers that only need to
+    convert accessible coordinates (the tree reader, the event watcher) must
+    not pay for a full Capturer just to ask how big the screen is.
+    """
+    global _NATIVE_SIZE
+    if _NATIVE_SIZE is None:
+        try:
+            import mss
+
+            with mss.mss() as sct:
+                monitor = sct.monitors[1]
+                _NATIVE_SIZE = (int(monitor["width"]), int(monitor["height"]))
+        except Exception:
+            _NATIVE_SIZE = (LOGICAL_W, LOGICAL_H)
+    return _NATIVE_SIZE
+
+
 def state_dir() -> Path:
     """Directory holding the local token, the SQLite store and logs."""
     base = Path(os.environ.get("SMARTCOMP_STATE_DIR", Path.home() / ".local" / "state" / APP_NAME))

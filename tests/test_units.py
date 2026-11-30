@@ -1002,6 +1002,108 @@ class TestResolveElement(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(el["id"], "t1")
 
+    def test_accessibility_name_is_a_label_too(self):
+        # Regression: explain_screen/state_yaml elements carry their name in
+        # `n` (AT-SPI), never in `x` (OCR), so label matching used to miss
+        # every button the tree reported.
+        from smartcomp.elements import ElementRegistry
+
+        store = ElementRegistry()
+        store.register({"k": "a", "r": "push button", "n": "Allow",
+                        "b": [400, 300, 120, 40], "act": ["click"]})
+        self.perception.elements = store
+        el, err = tools_mod._resolve_element(self.perception, None, "allow")
+        self.assertIsNone(err)
+        self.assertEqual(el["n"], "Allow")
+
+    def test_stale_id_resolves_to_the_same_control(self):
+        # Regression for the agent loop: an id read before a repaint must
+        # still click the control now, instead of "unknown element id".
+        from smartcomp.elements import ElementRegistry
+
+        store = ElementRegistry()
+        first = store.register({"k": "a", "r": "push button", "n": "Save",
+                                "b": [200, 200, 100, 40]})
+        old_id = first["id"]
+        del store[old_id]  # repaint deletes it
+        store.register({"k": "a", "r": "push button", "n": "Save",
+                        "b": [202, 201, 100, 40]})
+        self.perception.elements = store
+        el, err = tools_mod._resolve_element(self.perception, old_id, None)
+        self.assertIsNone(err)
+        self.assertEqual(el["n"], "Save")
+
+
+class TestElementRegistry(unittest.TestCase):
+    """One id space for AT-SPI, OCR and the detector; ids survive repaints."""
+
+    def setUp(self):
+        from smartcomp.elements import ElementRegistry
+
+        self.store = ElementRegistry()
+
+    def test_repaint_at_a_nearby_position_keeps_the_id(self):
+        a = self.store.register({"k": "a", "r": "push button", "n": "Share",
+                                 "b": [500, 500, 100, 40]})
+        b = self.store.register({"k": "a", "r": "push button", "n": "Share",
+                                 "b": [503, 498, 100, 40]})
+        self.assertEqual(a["id"], b["id"])
+        self.assertEqual(b["b"], [503, 498, 100, 40])
+
+    def test_same_label_far_apart_gets_different_ids(self):
+        a = self.store.register({"k": "a", "r": "push button", "n": "Close",
+                                 "b": [50, 50, 40, 40]})
+        b = self.store.register({"k": "a", "r": "push button", "n": "Close",
+                                 "b": [800, 700, 40, 40]})
+        self.assertNotEqual(a["id"], b["id"])
+
+    def test_stale_id_recovers_the_live_control(self):
+        first = self.store.register({"k": "a", "r": "push button", "n": "Send",
+                                     "b": [100, 100, 80, 30]})
+        old = first["id"]
+        del self.store[old]
+        self.store.register({"k": "a", "r": "push button", "n": "Send",
+                             "b": [104, 103, 80, 30]})
+        recovered = self.store.resolve(old)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered["n"], "Send")
+
+    def test_unknown_id_stays_unknown(self):
+        self.assertIsNone(self.store.resolve("deadbeef"))
+
+    def test_merge_prunes_only_superseded_kinds(self):
+        self.store.register({"k": "a", "r": "push button", "n": "Gone",
+                             "b": [200, 200, 60, 30]})
+        self.store.register({"k": "t", "b": [200, 400, 80, 20], "x": "Kept",
+                             "u": 1})
+        fresh = {"k": "a", "r": "push button", "n": "Now",
+                 "b": [300, 300, 60, 30]}
+        self.store.merge([fresh], prune_rect=[0, 0, 1000, 1000], prune_kinds={"a"})
+        labels = [e.get("n") or e.get("x") for e in self.store.values()]
+        self.assertIn("Now", labels)
+        self.assertIn("Kept", labels)
+        self.assertNotIn("Gone", labels)
+
+    def test_merge_drops_the_ocr_duplicate_of_a_tree_node(self):
+        box = [400, 300, 120, 40]
+        self.store.register({"k": "t", "b": box, "x": "Allow", "u": 1})
+        fresh = {"k": "a", "r": "push button", "n": "Allow", "b": box,
+                 "act": ["click"]}
+        self.store.merge([fresh], prune_rect=[0, 0, 1000, 1000], prune_kinds={"a"})
+        matches = [e for e in self.store.values()
+                   if (e.get("n") or e.get("x")) == "Allow"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["k"], "a")
+
+    def test_ids_are_one_namespace_across_sources(self):
+        from smartcomp import atspi, elements, perception, uistate
+
+        box = [10, 20, 30, 40]
+        self.assertEqual(atspi._eid("push button", "Save", box),
+                         elements.element_id("a", box, "Save", role="push button"))
+        self.assertEqual(perception._eid("t", box, "Save"),
+                         uistate.element_id("t", box, "Save"))
+
 
 class TestActionReports(unittest.TestCase):
     """Action results carry what the action did to the screen, as element ids."""
@@ -1632,27 +1734,44 @@ class TestXWindowParsing(unittest.TestCase):
         self.assertTrue(all(f["source"] == "x-tree" for f in found))
 
 
-class TestVisionDecider(unittest.TestCase):
-    """The decider picks the explanation that repeats more of the other's
-    distinctive words -- the more accurate reading of the same screen."""
+class TestVisionExplain(unittest.TestCase):
+    """Explanation is deterministic now: the state already has the facts.
 
-    def test_mirage_picks_when_it_covers_the_words(self):
-        v = vision_mod.decide(
-            ocr_text="premium status async def env filtered",
-            mirage_lines=["premium", "status", "async def", "env", "queue"])
-        self.assertEqual(v["decided"], "mirage")
+    History this encodes: Mirage (an image VLM) duplicated the tree and cost
+    ~200 MB; asking the 135M text model produced "qterminal qterminal
+    qterminal" in 4.5 s. So explain() parses the YAML it is given, always
+    answers, and never invents a scene.
+    """
 
-    def test_ocr_picks_when_mirage_adds_nothing(self):
-        v = vision_mod.decide(
-            ocr_text="hello world", mirage_lines=[])
-        self.assertEqual(v["decided"], "ocr")
-        v = vision_mod.decide("hello world", ["lorem ipsum dolor"])
-        self.assertEqual(v["decided"], "ocr")
+    YAML = ("screen: 960x540\n"
+            'app: firefox | "Instagram"\n'
+            "focused: Instagram\n"
+            "popups:\n  - new-window: \"Save changes?\"\n"
+            "elements: 12/12\n  - a1: \"Save\" [c]\n")
 
-    def test_why_names_the_coverage(self):
-        v = vision_mod.decide("alpha beta gamma", ["alpha beta gamma delta epsilon"])
-        self.assertEqual(v["decided"], "mirage")
-        self.assertIn("3/5", v["why"])
+    def test_explains_from_state_without_a_model(self):
+        out = vision_mod.explain(self.YAML, goal="save the file")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["source"], "state")
+        self.assertIn("firefox", out["summary"])
+        self.assertIn("Save changes?", out["summary"])
+        self.assertIn("12 addressable", out["summary"])
+        self.assertIn("Goal: save the file", out["summary"])
+
+    def test_empty_state_still_answers(self):
+        out = vision_mod.explain("")
+        self.assertTrue(out["ok"])
+        self.assertIn("No controls", out["summary"])
+
+    def test_explain_never_reads_pixels(self):
+        """The API takes YAML state, not an image path -- the old Mirage
+        signature must not come back by accident."""
+        import inspect
+
+        params = list(inspect.signature(vision_mod.explain).parameters)
+        self.assertEqual(params[0], "state_yaml")
+        self.assertFalse(hasattr(vision_mod, "describe"))
+        self.assertFalse(hasattr(vision_mod, "decide"))
 
 
 class TestHttpDialectRouting(unittest.TestCase):
@@ -2213,6 +2332,458 @@ class TestTaskQueue(unittest.TestCase):
         self.assertEqual(self.memory.skill(name)["description"],
                          "task:open the example page")
         self.assertIsNone(tasks_mod.learned_plan(self.memory, "something else entirely"))
+
+
+class TestUiStateFusion(unittest.TestCase):
+    """One inventory, no duplicates: the tree wins, OCR fills gaps."""
+
+    def _el(self, kind, box, text="", name="", role="", act=None):
+        from smartcomp import uistate
+
+        el = {"id": uistate.element_id(kind, box, text or name), "k": kind,
+              "b": box}
+        if kind == "a":
+            el.update({"r": role, "n": name})
+            if act:
+                el["act"] = act
+        elif kind == "t":
+            el.update({"x": text, "u": 1})
+        return el
+
+    def test_ocr_line_explained_by_accessible_node_is_dropped(self):
+        from smartcomp import uistate
+
+        node = self._el("a", [10, 20, 80, 30], name="Save", role="push button",
+                        act=["click"])
+        ocr = self._el("t", [12, 22, 70, 24], text="Save")
+        fused, stats = uistate.fuse([node], [ocr], [])
+        self.assertEqual(len(fused), 1)
+        self.assertEqual(fused[0]["k"], "a")
+        self.assertEqual(stats["dropped"], 1)
+
+    def test_ocr_text_the_tree_cannot_see_survives(self):
+        from smartcomp import uistate
+
+        node = self._el("a", [10, 20, 80, 30], name="Save", role="push button")
+        canvas_text = self._el("t", [400, 300, 90, 20], text="Hello canvas")
+        fused, _ = uistate.fuse([node], [canvas_text], [])
+        self.assertEqual([e["k"] for e in fused], ["a", "t"])
+
+    def test_icon_under_a_known_element_is_dropped(self):
+        from smartcomp import uistate
+
+        node = self._el("a", [0, 0, 40, 40], name="Menu", role="push button")
+        icon = self._el("i", [2, 2, 36, 36])
+        fused, stats = uistate.fuse([node], [], [icon])
+        self.assertEqual(len(fused), 1)
+        self.assertEqual(stats["dropped"], 1)
+
+    def test_yaml_round_trip_is_compact_and_marks_untrusted(self):
+        from smartcomp import uistate
+
+        state = {"screen": [1920, 1080], "app": {"name": "firefox",
+                 "title": "Instagram"},
+                 "elements": [self._el("a", [10, 20, 80, 30], name="Share",
+                                       role="push button", act=["click"]),
+                              self._el("t", [400, 300, 90, 20], text="like")],
+                 "untrusted": ["like"]}
+        text = uistate.to_yaml(state)
+        self.assertIn("elements: 2/2", text)
+        self.assertIn("Share", text)
+        self.assertIn("[c]", text)
+        self.assertIn("untrusted:", text)
+        # The whole point: much cheaper than the JSON object form.
+        import json
+
+        self.assertLess(len(text), len(json.dumps(state)))
+
+    def test_compress_quantises_and_drops_empty_labels(self):
+        from smartcomp import uistate
+
+        els = [self._el("t", [101, 201, 20, 20], text="a"),
+               self._el("t", [100, 200, 20, 20], text="b"),
+               self._el("t", [50, 50, 5, 5], text="")]
+        out = uistate.compress(els)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0].split()[0], out[1].split()[0])
+
+    def test_ring_returns_only_the_delta(self):
+        from smartcomp import uistate
+
+        ring = uistate.StateRing(size=4)
+        a = {"elements": [{"id": "a", "b": [0, 0, 1, 1]}]}
+        b = {"elements": [{"id": "b", "b": [0, 0, 1, 1]}]}
+        first = ring.push(a)
+        ring.push(b)
+        delta = ring.delta(first["seq"])
+        self.assertFalse(delta["full"])
+        self.assertEqual([e["id"] for e in delta["add"]], ["b"])
+        self.assertEqual(delta["del"], ["a"])
+        self.assertTrue(ring.delta(999)["full"])
+
+
+class TestEventBus(unittest.TestCase):
+    def setUp(self):
+        from smartcomp import events
+
+        self.events = events
+        self.bus = events.Bus()
+
+    def test_take_returns_each_event_once(self):
+        self.bus.emit("window_open", title="a")
+        self.bus.emit("focus", title="b")
+        fresh, cursor = self.bus.take()
+        self.assertEqual([e["kind"] for e in fresh], ["window_open", "focus"])
+        self.assertEqual(cursor, 2)
+        again, _ = self.bus.take()
+        self.assertEqual(again, [])
+
+    def test_urgent_events_survive_a_capped_block(self):
+        for i in range(10):
+            self.bus.emit("screen_change", tiles=i)
+        self.bus.emit("popup", urgent=True, title="Save?")
+        fresh, _ = self.bus.take(limit=3)
+        self.assertEqual(fresh[0]["kind"], "popup")
+        self.assertEqual(len(fresh), 3)
+
+    def test_wait_wakes_on_a_later_event(self):
+        def emit_later():
+            time.sleep(0.1)
+            self.bus.emit("popup", urgent=True, title="hi")
+
+        threading.Thread(target=emit_later, daemon=True).start()
+        event = self.bus.wait(0, timeout=2.0)
+        self.assertIsNotNone(event)
+        self.assertEqual(event["kind"], "popup")
+
+    def test_wait_times_out_without_events(self):
+        self.assertIsNone(self.bus.wait(0, timeout=0.05))
+
+    def test_ring_is_bounded(self):
+        for i in range(self.events.MAX_EVENTS + 25):
+            self.bus.emit("tick", n=i)
+        self.assertLessEqual(self.bus.status()["buffered"], self.events.MAX_EVENTS)
+
+
+class TestWeights(unittest.TestCase):
+    """The policy really moves: outcomes and edits both change predictions."""
+
+    def setUp(self):
+        from smartcomp import weights
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "w.json"
+        self.weights = weights.Weights(path=self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_success_raises_the_score_for_the_same_goal(self):
+        from smartcomp import weights
+
+        goal = "post a reel to instagram"
+        before = self.weights.score(goal, "upload flow")
+        for _ in range(6):
+            self.weights.observe(goal, "upload flow", True)
+        after = self.weights.score(goal, "upload flow")
+        self.assertGreater(after, before)
+        self.assertGreater(after, 0.5)
+        self.assertTrue(self.path.exists())
+
+    def test_failure_lowers_the_score(self):
+        goal = "post a reel to instagram"
+        for _ in range(6):
+            self.weights.observe(goal, "upload flow", False)
+        self.assertLess(self.weights.score(goal, "upload flow"), 0.5)
+
+    def test_direct_edit_changes_the_next_decision(self):
+        before = self.weights.score("post a reel", "x")
+        self.weights.edit("intent:post", 3.0)
+        self.assertGreater(self.weights.score("post a reel", "x"), before)
+        self.assertGreater(self.weights.score("post a reel", "x"), 0.5)
+        self.assertEqual(self.weights.top(1)[0]["feature"], "intent:post")
+
+    def test_ranking_prefers_the_strategy_that_has_won(self):
+        goal = "post to instagram"
+        for _ in range(8):
+            self.weights.observe(goal, "instagram composer flow", True)
+        for _ in range(8):
+            self.weights.observe(goal, "generic browser guess", False)
+        ranked = self.weights.rank(goal, [
+            {"description": "generic browser guess"},
+            {"description": "instagram composer flow"},
+        ])
+        self.assertEqual(ranked[0]["description"], "instagram composer flow")
+
+    def test_weights_persist_across_instances(self):
+        from smartcomp import weights
+
+        self.weights.observe("post to instagram", "flow", True)
+        reopened = weights.Weights(path=self.path)
+        self.assertEqual(reopened.updates, 1)
+        self.assertGreater(len(reopened.w), 1)
+
+
+class TestBrainIntent(unittest.TestCase):
+    def test_parses_a_posting_sentence(self):
+        from smartcomp import brain
+
+        intent = brain.parse_intent(
+            'post the reel /home/damon/Videos/clip.mp4 to instagram with '
+            'caption "behind the scenes"')
+        self.assertEqual(intent["verb"], "post")
+        self.assertEqual(intent["site"], "instagram")
+        self.assertEqual(intent["file"], "/home/damon/Videos/clip.mp4")
+        self.assertEqual(intent["caption"], "behind the scenes")
+
+    def test_parses_open_and_url(self):
+        from smartcomp import brain
+
+        intent = brain.parse_intent("open firefox and go to news.ycombinator.com")
+        self.assertEqual(intent["verb"], "open")
+        self.assertEqual(intent["app"], "firefox")
+        self.assertIsNotNone(intent["url"])
+
+    def test_flow_is_selected_for_posting(self):
+        from smartcomp import brain, flows
+
+        intent = brain.parse_intent("post this video to instagram")
+        flow = flows.flow_for(intent)
+        self.assertIsNotNone(flow)
+        self.assertIn("instagram", flow["url"])
+        self.assertIsNone(flows.flow_for(brain.parse_intent("read the screen")))
+
+    def test_first_json_survives_model_prose(self):
+        from smartcomp import brain
+
+        reply = brain._first_json(
+            'sure! {"action": "click", "target": "Share"} hope that helps')
+        self.assertEqual(reply["target"], "Share")
+        self.assertIsNone(brain._first_json("no json here"))
+
+
+class TestBrainSimpleDecision(unittest.TestCase):
+    """A rule must recognise its own goal as already satisfied.
+
+    Live failure this guards: "open firefox" re-fired launch_app every step
+    because the rule had no "already open" branch, so the task escalated
+    with "screen did not change" after doing the right thing three times.
+    """
+
+    class _Wins:
+        def __init__(self, windows):
+            self.windows = windows
+
+        def list(self):
+            return self.windows
+
+    def _brain(self, windows):
+        from smartcomp import brain, events, memory as memory_mod
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        memory = memory_mod.Memory(path=Path(tmp.name) / "m.db")
+        instance = brain.Brain({}, memory, self._Wins(windows), None,
+                               events.Bus())
+        from smartcomp import weights as weights_mod
+
+        instance.weights = weights_mod.Weights(path=Path(tmp.name) / "w.json")
+        return instance
+
+    def test_open_is_done_once_the_window_exists(self):
+        win = {"id": "w1", "active": True, "comm": "firefox",
+               "class": "firefox", "title": "New Tab", "x": 0, "y": 0,
+               "w": 960, "h": 540}
+        brain = self._brain([win])
+        decision = brain._simple_decision("open firefox",
+                                          {"verb": "open", "app": "firefox"},
+                                          {"elements": [], "focused": "New Tab"})
+        self.assertEqual(decision["action"], "done")
+
+    def test_open_launches_when_nothing_is_running(self):
+        brain = self._brain([])
+        decision = brain._simple_decision("open firefox",
+                                          {"verb": "open", "app": "firefox"},
+                                          {"elements": [], "focused": None})
+        self.assertEqual(decision, {"action": "open", "app": "firefox"})
+
+    def test_url_navigates_until_the_title_shows_the_site(self):
+        win = {"id": "w1", "active": True, "comm": "firefox",
+               "class": "firefox", "title": "New Tab", "x": 0, "y": 0,
+               "w": 960, "h": 540}
+        brain = self._brain([win])
+        pending = brain._simple_decision(
+            "go to example.com", {"verb": None, "url": "https://example.com"},
+            {"elements": [], "focused": "New Tab"})
+        self.assertEqual(pending["action"], "goto")
+        loaded = brain._simple_decision(
+            "go to example.com", {"verb": None, "url": "https://example.com"},
+            {"elements": [], "focused": "Example Domain"})
+        self.assertEqual(loaded["action"], "done")
+
+
+class TestBrainEscalation(unittest.TestCase):
+    """The behaviour the redesign exists for: when it cannot decide, it asks.
+
+    A brain with no model, no matching flow and an empty screen must not
+    click anything; it must return needs_guidance with the screen and put the
+    task in the pending queue so guide() can resume it.
+    """
+
+    class _Wins:
+        def list(self):
+            return [{"id": "w1", "active": True, "comm": "firefox",
+                     "title": "Example", "x": 0, "y": 0, "w": 960, "h": 540,
+                     "pid": 0}]
+
+    class _Perception:
+        elements = {}
+        seq = 1
+
+        def get_changes(self, detect=False):
+            return {"seq": 1, "add": [], "del": []}
+
+    def setUp(self):
+        from smartcomp import brain, events, memory as memory_mod
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.memory = memory_mod.Memory(path=Path(self.tmp.name) / "m.db")
+        self.bus = events.Bus()
+        self.brain = brain.Brain({}, self.memory, self._Wins(),
+                                 self._Perception(), self.bus)
+        # Never touch the daemon's real policy file from a test.
+        from smartcomp import weights as weights_mod
+
+        self.brain.weights = weights_mod.Weights(
+            path=Path(self.tmp.name) / "w.json")
+        self.brain.llm.available = lambda: False
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_undecidable_goal_escalates_instead_of_clicking(self):
+        out = self.brain.do("post the clip /tmp/x.mp4 to instagram")
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["needs_guidance"])
+        self.assertIn("task_id", out)
+        self.assertIn("screen", out)
+        self.assertTrue(out["screen"].startswith("screen:"))
+        self.assertIn(out["task_id"], self.brain._pending)
+
+    def test_escalation_is_pushed_and_visible_in_events(self):
+        out = self.brain.do("post the clip /tmp/x.mp4 to instagram")
+        pushed = [e for e in self.bus.since(0) if e["kind"] == "needs_guidance"]
+        self.assertTrue(pushed)
+        self.assertEqual(pushed[0]["task_id"], out["task_id"])
+        self.assertTrue(pushed[0]["urgent"])
+
+    def test_guidance_with_no_matching_label_escalates_again_with_context(self):
+        out = self.brain.do("post the clip /tmp/x.mp4 to instagram")
+        again = self.brain.guide(out["task_id"], "click the thing on the left")
+        self.assertFalse(again["ok"])
+        self.assertTrue(again["needs_guidance"])
+        # The guidance is not lost: it is stored for the next run.
+        self.assertIsNotNone(
+            self.memory.recall("guide:post the clip tmp x mp4 to instagram")["value"])
+
+
+class TestLocalModel(unittest.TestCase):
+    """The in-process model: no service, grounded output, honest absence.
+
+    The design claim under test is that only labels present on screen can be
+    produced -- the schema's target enum is built from the state, so a
+    hallucinated button is unspeakable rather than merely rejected.
+    """
+
+    def test_prompt_builder_is_the_one_training_uses(self):
+        from smartcomp import local_llm, training  # noqa: F401
+
+        prompt = local_llm.build_prompt("post a reel", "open composer",
+                                        ["Create", "Home"])
+        self.assertIn("Goal: post a reel", prompt)
+        self.assertIn("Buttons: Create, Home", prompt)
+        self.assertIn('"action":"click"', prompt)
+
+    def test_missing_model_file_is_reported_not_crashed(self):
+        from smartcomp import local_llm
+
+        with unittest.mock.patch.object(local_llm.config, "BRAIN_MODEL_PATH",
+                                        Path("/nonexistent/model.gguf")):
+            instance = local_llm.LocalLLM()
+            self.assertFalse(instance.available())
+            self.assertIsNone(instance.choose("x", "y", ["A"]))
+            self.assertFalse(instance.status()["loaded"])
+
+    def test_model_file_exists_for_the_configured_default(self):
+        from smartcomp import local_llm
+
+        self.assertTrue(local_llm.llm().path.exists(),
+                        f"missing model weights: {local_llm.llm().path}")
+
+    def test_optional_end_to_end_choice(self):
+        """Loads the real GGUF (a few hundred ms) and checks grounding."""
+        from smartcomp import local_llm
+
+        instance = local_llm.LocalLLM()
+        if not instance.available():
+            self.skipTest("model weights not present")
+        out = instance.choose("post a reel to instagram", "open the composer",
+                              ["Create", "Home", "Profile"])
+        self.assertIsNotNone(out, instance.last_error)
+        self.assertIn(out["target"], ["Create", "Home", "Profile", ""])
+        instance.unload()
+
+
+class TestTrainingPipeline(unittest.TestCase):
+    """Traces -> dataset -> (LoRA) is the weight-editing path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig = config.state_dir
+        config.state_dir = lambda: Path(self.tmp.name)
+
+    def tearDown(self):
+        config.state_dir = self._orig
+
+    def test_verified_actions_become_training_pairs(self):
+        from smartcomp import training
+
+        training.record("post a reel", "open composer", ["Create", "Home"],
+                        {"action": "click", "target": "Create"}, ok=True)
+        rows = training.dataset()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Buttons: Create, Home", rows[0]["prompt"])
+        self.assertEqual(json.loads(rows[0]["completion"])["target"], "Create")
+
+    def test_failed_or_unaddressable_steps_are_not_traces(self):
+        from smartcomp import training
+
+        training.record("g", "m", ["A"], {"action": "click", "target": "A"},
+                        ok=False)
+        training.record("g", "m", ["A"], {"action": "done"}, ok=True)
+        self.assertEqual(training.dataset(), [])
+
+    def test_export_writes_jsonl_and_status_is_honest(self):
+        from smartcomp import training
+
+        training.record("g", "m", ["A", "B"], {"action": "click", "target": "B"},
+                        ok=True)
+        out = training.export()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["examples"], 1)
+        self.assertIn("examples", out)
+        status = training.status()
+        self.assertEqual(status["traces"], 1)
+        self.assertIn("trainable", status)
+
+    def test_finetune_refuses_without_enough_traces(self):
+        from smartcomp import training
+
+        out = training.finetune(steps=1)
+        self.assertFalse(out["ok"])
+        self.assertIn("trace", out["error"])
 
 
 if __name__ == "__main__":

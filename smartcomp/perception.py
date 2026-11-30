@@ -12,7 +12,6 @@ screen; it is flagged with `u: 1` so the caller's prompt can fence it.
 
 from __future__ import annotations
 
-import hashlib
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,6 +21,7 @@ import numpy as np
 from . import config
 from .capture import Capturer
 from .detector import Detector
+from .elements import ElementRegistry, element_id
 from .ocr import Ocr
 
 
@@ -29,9 +29,9 @@ def _permille(v: float, span: int) -> int:
     return int(round(v / span * 1000))
 
 
-def _eid(kind: str, box: list[int], text: str) -> str:
-    raw = f"{kind}|{box[0]}|{box[1]}|{box[2]}|{box[3]}|{text}".encode()
-    return hashlib.blake2b(raw, digest_size=3).hexdigest()
+# One id space for AT-SPI, OCR and the detector (see elements.py). Kept as
+# `_eid` because callers and tests use that name.
+_eid = element_id
 
 
 def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -60,7 +60,7 @@ class Perception:
             conf=config.DETECTOR_CONF,
             iou=config.DETECTOR_IOU,
         )
-        self.elements: dict[str, dict] = {}
+        self.elements = ElementRegistry()
         self.seq = 0
         self.last_stats: dict[str, float] = {}
         # OCR submits a process per changed region and the detector runs an
@@ -149,14 +149,14 @@ class Perception:
 
         new_items: list[dict] = []
         for el in added:
-            eid = el["id"]
-            prev = self.elements.get(eid)
-            if prev is None:
-                self.elements[eid] = el
-                new_items.append(el)
-            elif prev.get("x") != el.get("x") or prev["b"] != el["b"]:
-                self.elements[eid] = el
-                new_items.append(el)
+            # Ask the registry before it re-admits the element: an identical
+            # observation keeps its id and is not reported again, while a
+            # moved or relabelled one inherits the same id and is reported.
+            prev = self.elements.peek(el)
+            moved = prev is None or prev.get("x") != el.get("x") or prev["b"] != el["b"]
+            stored = self.elements.register(el)
+            if moved:
+                new_items.append(stored)
 
         removed = [eid for eid in removed if eid not in self.elements]
         total_ms = (time.perf_counter() - t_start) * 1000.0
@@ -229,17 +229,15 @@ class Perception:
                 _permille(line.h, native_h),
             ]
             text = line.text[:160]
-            eid = _eid("t", box, text)
             el = {
-                "id": eid,
+                "id": _eid("t", box, text),
                 "k": "t",
                 "b": box,
                 "x": text,
                 "c": round(line.conf / 100.0, 2),
                 "u": 1,
             }
-            self.elements[eid] = el
-            out.append(el)
+            out.append(self.elements.register(el))
         self.last_stats = {
             **(self.last_stats or {}),
             stats_key: round(self.ocr.last_ms, 1),

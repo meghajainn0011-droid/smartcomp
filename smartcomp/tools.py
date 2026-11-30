@@ -21,6 +21,7 @@ import numpy as np
 
 from . import apps as apps_mod
 from . import config
+from . import elements as el_mod
 from . import lock as lock_mod
 from .apps import APP_ALLOWLIST
 from .display import Display
@@ -80,9 +81,10 @@ def _describe(el: dict) -> dict:
     is tokens without a use here.
     """
     cx, cy = _center(el["b"])
-    out = {"id": el["id"], "k": el["k"], "center": [cx, cy]}
-    if el.get("x"):
-        out["text"] = el["x"][:60]
+    label = el_mod.label_of(el)
+    out = {"id": el["id"], "k": el.get("k") or "a", "center": [cx, cy]}
+    if label:
+        out["text"] = label[:60]
     return out
 
 
@@ -232,53 +234,119 @@ def _resolve_element(perception: Perception, element_id: str | None,
     worse than asking. A label that matches nothing lists what IS visible
     so the label can be corrected in one retry instead of a full re-read.
     """
+    store = perception.elements
     if element_id:
-        el = perception.elements.get(element_id)
-        if el is None:
-            return None, {
-                "ok": False,
-                "error": f"unknown element id {element_id}",
-                "hint": ("ids come from get_changes or an action's changed "
-                         "block; the screen may have moved on -- get_changes"),
-            }
-        return el, None
-    needle = (label or "").strip().lower()
+        el = store.get(element_id)
+        if el is not None:
+            return el, None
+        # The screen may have repainted, the window moved, or a daemon
+        # restart cleared the store. Recover the id by the control's identity
+        # instead of making the agent re-read and retry forever.
+        resolve = getattr(store, "resolve", None)
+        if resolve is not None:
+            el = resolve(element_id)
+            if el is not None:
+                return el, None
+        _refresh_elements(perception)
+        el = store.get(element_id)
+        if el is None and resolve is not None:
+            el = resolve(element_id)
+        if el is not None:
+            return el, None
+        return None, {
+            "ok": False,
+            "error": f"unknown element id {element_id}",
+            "visible_text": _visible_labels(store),
+            "hint": ("that id is gone from the screen. Use the ids in "
+                     "`visible_text`/get_changes now, or call click_element "
+                     "with label=\"...\" and let smartcomp locate it"),
+        }
+    needle = el_mod.normalise(label)
     if not needle:
         return None, {"ok": False, "error": "give element_id or label"}
-    exact: list[dict] = []
-    partial: list[dict] = []
-    for el in perception.elements.values():
-        text = (el.get("x") or "").strip()
-        if not text:
-            continue
-        low = text.lower()
-        if low == needle:
-            exact.append(el)
-        elif needle in low:
-            partial.append(el)
+    resolver = getattr(store, "resolve_label", None)
+    if resolver is not None:
+        exact, partial = resolver(needle)
+    else:  # plain-dict fixtures from older calls
+        exact, partial = [], []
+        for el in store.values():
+            text = el_mod.normalise(el_mod.label_of(el))
+            if not text:
+                continue
+            if text == needle:
+                exact.append(el)
+            elif needle in text:
+                partial.append(el)
     pool = exact or partial
+    if len(pool) > 1:
+        # An accessible node and an OCR line can describe the same control.
+        # The tree carries role and action, so it is the reliable target;
+        # preferring it prevents a needless "N elements match" refusal.
+        accessible = [el for el in pool if el.get("k") == "a"]
+        if accessible:
+            pool = accessible
     if len(pool) == 1:
         return pool[0], None
     if not pool:
-        visible: list[str] = []
-        for el in perception.elements.values():
-            text = (el.get("x") or "").strip()
-            if text and text[:48] not in visible:
-                visible.append(text[:48])
-            if len(visible) >= 8:
-                break
-        return None, {
-            "ok": False,
-            "error": f"no element labelled {label!r}",
-            "visible_text": visible,
-            "hint": ("labels are OCR text of kind t; icon-only buttons (kind i) "
-                     "have no label -- address them by id from get_changes"),
-        }
+        # The label may simply not have been observed yet (a fresh window).
+        _refresh_elements(perception)
+        if resolver is not None:
+            exact, partial = resolver(needle)
+            pool = exact or partial
+        if len(pool) == 1:
+            return pool[0], None
+        if not pool:
+            return None, {
+                "ok": False,
+                "error": f"no element labelled {label!r}",
+                "visible_text": _visible_labels(store),
+                "hint": ("labels come from the accessibility tree (kind a) and "
+                         "OCR (kind t); icon-only buttons (kind i) have no label "
+                         "-- address them by id from get_changes"),
+            }
     return None, {
         "ok": False,
         "error": f"{len(pool)} elements match {label!r}",
         "matches": [_describe(el) for el in pool[:8]],
     }
+
+
+def _visible_labels(store, limit: int = 10) -> list[str]:
+    """What the store can currently see, for a one-retry label correction."""
+    out: list[str] = []
+    try:
+        items = store.values()
+    except AttributeError:
+        return out
+    for el in items:
+        text = el_mod.label_of(el)[:48]
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _refresh_elements(perception: Perception) -> None:
+    """One self-heal pass: learn what is on screen right now.
+
+    The brain's observation is the only pass that fuses the accessibility
+    tree with OCR, and it is the store every id came from; asking it directly
+    costs ~0.2 s and avoids the agent needing a separate explain_screen call.
+    """
+    from . import brain as brain_mod
+
+    brain = brain_mod.brain()
+    if brain is not None and brain.perception is perception:
+        try:
+            brain.observe()
+            return
+        except Exception:
+            pass
+    try:
+        perception.get_changes()
+    except Exception:
+        pass
 
 
 # A report answers "what did MY action bring up": an element within this
@@ -416,7 +484,9 @@ _ACTIONS_NEEDING_SCREEN = frozenset({
     # perception: pixels must show the desktop, not a lock screen
     "get_changes", "find", "read_window", "read_region", "wait_for_change",
     "screen_state", "screenshot", "describe_screen", "explain_screen",
-    "popups", "watch_popups",
+    "popups", "watch_popups", "state_yaml", "atspi_tree",
+    # the brain drives the desktop, so it must run where the desktop is
+    "do", "guide",
     # input: XTEST events go to the lock screen's grab while locked
     "context_menu", "click_element", "drag_element", "draw_stroke", "scroll",
     "type_text", "key", "key_down", "key_up",
@@ -443,6 +513,9 @@ _LOCAL_ONLY = frozenset({
     "media_understand", "media_listen", "media_watch", "media_audio_check",
     "media_capabilities", "app_owners", "app_release",
     "task_queue", "task_cancel", "task_model",
+    # the event bus and the brain's learned state belong to this daemon
+    "next_event", "events", "event_status", "brain_status", "brain_teach",
+    "brain_weight_edit", "brain_train",
 })
 
 
@@ -457,6 +530,18 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     _WINS = wins
     registry: dict[str, callable] = {}
     display = display or Display()
+
+    # The daemon's own attention. The watcher is started here rather than in
+    # serve() so every construction path (tests, sessions, `smartcomp once`)
+    # gets the same self-reporting behaviour and the same bus instance that
+    # the brain pushes escalations onto.
+    from . import brain as brain_mod
+    from . import events as events_mod
+
+    bus = events_mod.bus()
+    bus.bind(wins, perception)
+    bus.start()
+    brain = brain_mod.configure(registry, memory, wins, perception, bus)
 
     def _agent_display_call(fn, args, kwargs) -> tuple[dict | None, str | None]:
         """Run a screen tool on the agent's own display while the host is locked.
@@ -591,6 +676,16 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
                 err = str(result.get("error") or "")[:200] or None
             memory.log(fn.__name__, kwargs, ok, (time.perf_counter() - start) * 1000,
                        error=err)
+            # Piggyback: whatever changed while the caller was away rides
+            # along with the answer it was already paying for. This is what
+            # removes "call popups() to check" from the agent's job -- a
+            # popup that appeared mid-flow is in the next tool result.
+            if (isinstance(result, dict) and not bus.internal()
+                    and fn.__name__ not in ("next_event", "events", "event_status")):
+                fresh, cursor = bus.take()
+                if fresh:
+                    result = {**result, "events": fresh,
+                              "events_cursor": cursor}
             return result
 
         registry[fn.__name__] = wrapper
@@ -602,8 +697,20 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         from mcp.types import CallToolResult, TextContent
 
         @functools.wraps(fn)
-        def mcp_wrapper(*args, **kwargs):
-            out = wrapper(*args, **kwargs)
+        async def mcp_wrapper(*args, **kwargs):
+            # FastMCP calls a SYNC tool function directly on the event loop
+            # (mcp 1.26, func_metadata.call_fn_with_arg_validation). Every
+            # smartcomp tool is blocking, so one 20 s brain task made the
+            # whole daemon unreachable -- measured 2026-11-30: three
+            # concurrent event_status probes each timed out at 6 s while a
+            # `do` ran, and answered in 40 ms afterwards. Offloading to a
+            # worker thread is what makes the daemon concurrent at all, and
+            # it is a prerequisite for a blocking next_event. The default
+            # anyio limiter (40) is the concurrency ceiling.
+            import anyio
+
+            out = await anyio.to_thread.run_sync(
+                functools.partial(wrapper, *args, **kwargs))
             is_err = isinstance(out, dict) and (out.get("ok") is False or out.get("error"))
             if not isinstance(out, dict):
                 out = {"result": out}
@@ -653,9 +760,11 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         needle = text.lower().strip()
         hits = []
         for el in perception.elements.values():
-            if el["k"] == "t" and needle and needle in el["x"].lower():
+            label = el_mod.label_of(el)
+            if needle and needle in label.lower():
                 cx, cy = _center(el["b"])
-                hits.append({"id": el["id"], "text": el["x"], "box": el["b"], "center": [cx, cy]})
+                hits.append({"id": el["id"], "k": el.get("k") or "a",
+                             "text": label, "box": el["b"], "center": [cx, cy]})
         hits.sort(key=lambda h: h["box"][1])
         return {"count": len(hits), "matches": hits[: max(1, limit)]}
 
@@ -756,10 +865,11 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         """
         win_list = wins.list()
         active = next((w for w in win_list if w.get("active")), None)
-        # A delta pass first so the store reflects NOW (cheap on a still
-        # screen: tiles unchanged skip OCR and the detector). Then the
-        # inventory and the color grab ride the same perception state.
-        perception.get_changes()
+        # The fused observation is the same inventory explain_screen and
+        # state_yaml report, and the one every id resolves against. Building
+        # the description from the OCR-only store instead omitted every
+        # accessibility button -- the controls an agent most needs.
+        state = brain.observe()
         native_w, native_h = perception.capturer.native_size
         if active:
             img = perception.capturer.grab_rect(
@@ -768,74 +878,34 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             img = perception.capturer.capture().bgr
         colors = _dominant_colors(img)
         out = _compose_description(
-            active, win_list, list(perception.elements.values()),
+            active, win_list, state.get("elements") or [],
             colors, [native_w, native_h])
         return {"ok": True, **out}
 
     @tool
     def explain_screen() -> dict:
-        """Explain the active window: OCR + Mirage read the same pixels.
+        """Explain the active window from its real structure, not a picture.
 
-        Mirage (Cactus small VLM, needs `pip install cactus-compute`) reads
-        scene/objects/colors and text; smartcomp's OCR + GPA detector read
-        text, control ids and clickable boxes from the SAME window. A decider
-        compares them for confidence, but the report MERGES both answers --
-        colors, buttons, text and scene -- for the LLM to act on. Absent
-        Mirage this degrades to the OCR explanation with decider=ocr.
+        The accessibility tree supplies roles, names and exact bounds; OCR
+        supplies text the tree cannot expose (canvas, images, apps with no
+        a11y); the local small model turns that fused state into one
+        paragraph. Absent the model this still returns the full state, so
+        the answer is always actionable. Mirage is gone: a second image
+        model duplicated what the tree already knew, more slowly.
         """
-        active = next((w for w in wins.list() if w.get("active")), None)
-        # Raise the window FIRST: a screenshot grabs screen pixels at the
-        # window's rect, so an overlapping terminal would be captured instead
-        # (observed: "black page" with terminal text on a white Wikipedia
-        # page). Both readers must see the same raised pixels.
-        if active:
-            wins.activate(active["id"])
-            time.sleep(0.2)
-            active = next((w for w in wins.list() if w.get("active")), None)
-        shot = screenshot(window_id=(active_id := (
-            active["id"] if active else None
-        )))
-        if not shot.get("ok"):
-            return shot
-        perception.get_changes()
-        native_w, native_h = perception.capturer.native_size
-        desc = _compose_description(
-            active, wins.list(), list(perception.elements.values()),
-            _dominant_colors(
-                perception.capturer.grab_rect(
-                    active["x"], active["y"], active["w"], active["h"])
-            ) if active else [], [native_w, native_h])
-        # FRESH OCR of this window's pixels, NOT the persistent element store:
-        # the store keeps stale elements from earlier pages, which leaked
-        # ("Import bookmarks / OffSec / Kali") into later website reads.
-        ocr_lines = [l["x"] for l in perception.read_window(active)
-                     if l.get("x")] if active else []
-        out = {"ok": True, "decided_by": "ocr", **desc}
-        # Mirage reads from the saved window PNG (its documented input form).
-        mir =  _vision().describe(shot["path"])
-        out["mirage"] = mir
-        # MERGE both readers of the same screen into ONE understanding for
-        # the LLM: OCR text + Mirage text (deduplicated), Mirage's scene /
-        # relations, smartcomp's colors, controls and clickable ids. Nothing
-        # is thrown away. The decider only annotates confidence.
-        out["decider"] =  _vision().decide(" ".join(ocr_lines),
-                                        (mir.get("lines") or [])) if mir.get("ok") else {
-            "decided": "ocr", "why": mir.get("error", "unknown")}
-        mir_lines = mir.get("lines") or [] if mir.get("ok") else []
-        merged, seen = [], set()
-        for line in ocr_lines + mir_lines:
-            key = " ".join((line or "").lower().split())
-            if key and key not in seen:
-                seen.add(key)
-                merged.append(line)
-        out["mode"] = "merged"
-        out["lines"] = merged[:24]
-        out["ocr_lines"] = ocr_lines[:12]
-        out["mirage_lines"] = mir_lines[:12]
-        if mir.get("ok"):
-            out["scene"] = mir.get("scene")
-            out["relations"] = mir.get("relations")
-            out["reasoning"] = mir.get("reasoning")
+        from . import uistate as uistate_mod
+
+        state = brain.observe()
+        yaml_state = state.get("yaml") or ""
+        out = {"ok": True, "mode": "fused", "source": "state",
+               "app": state.get("app"), "yaml": yaml_state}
+        out.update({k: v for k, v in uistate_mod.compact_json(state).items()
+                    if k not in ("app",)})
+        explained = _vision().explain(yaml_state,
+                                     goal="explain the active window")
+        out["explanation"] = explained
+        out["summary"] = explained.get("summary")
+        out["source"] = explained.get("source", "state")
         return out
 
     @tool
@@ -947,54 +1017,38 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
 
     # -- pointer ----------------------------------------------------------
     @tool
-    def popups(report: bool = True) -> dict:
-        """List every popup/dialog currently on screen, as ids to act on.
+    def popups() -> dict:
+        """Popups/dialogs on screen right now, as ids you can click.
 
-        Watches the window list (small dialog windows), the X tree
-        (override-redirect notifications), AND a FRESH OCR of the active
-        window for in-page warning banners. When a popup is found, both
-        readers describe it -- smartcomp's OCR and Mirage -- and the decider
-        merges the result, so the agent gets one first-class `popups` block.
+        You should rarely need this: a popup is now PUSHED to you the moment
+        it appears (see the `events` block on every tool result, and
+        next_event). This call stays for an explicit inventory. It merges
+        three sources that miss different popups: the WM client list (small
+        dialog windows), the X tree (override-redirect notifications and
+        menus) and AT-SPI alert/dialog nodes, which know the exact buttons.
         """
         perception.get_changes()
-        # Snapshot windows BEFORE raising: activate() can re-stack/replace the
-        # client-list entries, so detecting after the raise misses a window
-        # the action report already saw (the sign-in popup case).
         found = popups_mod.detect(wins, perception, fresh_lines=[])
-        active = next((w for w in wins.list() if w.get("active")), None)
-        if active:
-            wins.activate(active["id"])
-            time.sleep(0.2)
-            active = next((w for w in wins.list() if w.get("active")), None)
-        if active:
-            shot = screenshot(window_id=active["id"] if active else None)
-            ocr = [l["x"] for l in perception.read_window(active)
-                   if l.get("x")] if active else []
-            mir =  _vision().describe(shot["path"]) if shot.get("ok") else {"ok": False}
-            mir_lines = (mir.get("lines") or []) if mir.get("ok") else []
-            # Feed the fresh text into banner detection without re-consuming
-            # the window snapshot (would drop the new-window event).
-            banners = popups_mod.detect_banners(ocr + mir_lines, wins, perception)
-            found.extend(banners)
-            out = popups_mod.summarize(found)
-            if found and report:
-                out["ocr_lines"] = ocr[:12]
-                if mir.get("ok"):
-                    out["mirage_lines"] = mir_lines[:12]
-                    out["decider"] =  _vision().decide(" ".join(ocr), mir_lines)
-                    out["scene"] = mir.get("scene")
-        else:
-            out = popups_mod.summarize(found)
-        return {"ok": True, "popups": out}
+        summary = popups_mod.summarize(found)
+        state = brain.observe()
+        for el in state.get("elements") or []:
+            if el.get("r") not in ("alert", "dialog") or not el.get("n"):
+                continue
+            summary["windows"].append(
+                {"source": "atspi", "title": el["n"][:100],
+                 "element": el["id"], "box": el["b"]})
+        if summary["windows"]:
+            summary["count"] = max(summary["count"], len(summary["windows"]))
+        return {"ok": True, "popups": summary,
+                "events": bus.since(0, limit=4)}
 
     @tool
     def watch_popups(timeout_s: float = 5.0) -> dict:
         """Block until a popup appears (or timeout), then report it.
 
-        Polls the element/window state for up to timeout_s; the instant a
-        dialog or menu shows, runs the dual read (OCR + Mirage + decider)
-        and returns the same first-class `popups` block. Use after an action
-        that might open a confirmation you must not miss.
+        Mostly redundant now -- popups are pushed in `events` and next_event
+        wakes you -- but useful as a single deliberate wait before a step
+        that is known to raise a confirmation.
         """
         deadline = time.time() + max(0.0, timeout_s)
         while True:
@@ -1456,8 +1510,8 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     @tool
     def media_watch(seconds: float = 6.0, frames: int = 4) -> dict:
         """Watch the current screen while a video plays: sample real frames
-        and read them with BOTH OCR and Mirage as JSON. Combined with
-        media_listen(), this understands a playing reel's graphics AND voice.
+        and OCR each one. Combined with media_listen(), this understands a
+        playing reel's on-screen text AND voice.
         """
         return _media().watch_screen(seconds=seconds, frames=frames)
 
@@ -1592,7 +1646,16 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         if it elapses the task keeps running and the reply carries `task_id`
         for task_status/task_cancel.
         """
+        from . import flows as flows_mod
         from . import tasks as tasks_mod
+
+        # A goal that describes a multi-step UI flow ("post the reel in ...
+        # to instagram with caption ...") belongs to the brain, not to the
+        # simple plan router: the brain owns the whole flow, handles popups
+        # itself, and asks for guidance instead of failing silently.
+        intent = brain_mod.parse_intent(goal)
+        if not steps and (flows_mod.flow_for(intent) or intent.get("file")):
+            return brain.do(goal, url=url, app=app, wait_s=timeout)
 
         run = tasks_mod.configure(registry, memory)
         name = None
@@ -1710,5 +1773,180 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         if distilled is not None:
             result["skill"] = distilled
         return result
+
+    # -- the brain: one call runs the flow, and it asks when stuck ---------
+    @tool
+    def do(goal: str, file: str | None = None, caption: str | None = None,
+           url: str | None = None, app: str | None = None,
+           timeout: float = 120.0) -> dict:
+        """Give the whole job to smartcomp and get one report back.
+
+        This is the primary tool. Describe the *outcome*; the brain plans,
+        drives the UI, verifies each step, and learns the flow:
+
+            do("post the reel in ~/Videos/clip.mp4 to instagram",
+               caption="behind the scenes")
+
+        You do NOT need to call get_changes, click_element or popups while
+        this runs: the brain observes between steps, handles popups it has
+        seen before, and only comes back to you when it genuinely cannot
+        decide. The reply is either
+        ``{ok: true, summary, steps, screen}`` or
+        ``{ok: false, needs_guidance: true, task_id, reason, screen, popups}``
+        -- then answer with guide(task_id, "...") and it continues from where
+        it stopped and remembers the answer.
+
+        `file`/`caption`/`url`/`app` override what the sentence implies.
+        `timeout` is how long this call waits before returning
+        ``pending: true`` (the task keeps running; use task_status).
+        """
+        return brain.do(goal, file=file, caption=caption, url=url, app=app,
+                        wait_s=timeout)
+
+    @tool
+    def guide(task_id: str, instruction: str,
+              timeout: float = 120.0) -> dict:
+        """Answer a stuck brain task; it resumes and learns your answer.
+
+        The instruction is plain language ("click Allow", "the caption box
+        is the one under the image", "press Next twice"). It is parsed
+        against the live screen first, then given to the local model, and the
+        resolved answer is stored: a popup that needed "click Allow" is
+        handled reflexively the next time that same dialog appears.
+        """
+        return brain.guide(task_id, instruction, wait_s=timeout)
+
+    @tool
+    def next_event(timeout_s: float = 20.0) -> dict:
+        """Wait for smartcomp to notice something, without polling.
+
+        Returns the first new event: a popup, a new/closed window, a focus
+        change, a screen change, a finished task, or `needs_guidance` when
+        the brain is stuck. Use it in place of repeated popups()/get_changes()
+        checks. `timeout: true` means nothing happened; that is a valid
+        answer, not a failure.
+        """
+        cursor = bus.status()["cursor"]
+        event = bus.wait(cursor, timeout=max(0.0, timeout_s))
+        if event is None:
+            return {"ok": True, "timeout": True,
+                    "waited_s": round(timeout_s, 1),
+                    "cursor": cursor}
+        bus.take()  # this event has now been delivered
+        return {"ok": True, "event": event,
+                "cursor": bus.status()["cursor"]}
+
+    @tool
+    def events(since: int = 0, limit: int = 20) -> dict:
+        """Events the watcher has recorded, oldest first. Cursor is `id`.
+
+        Every ordinary tool result already carries the new ones in its
+        `events` block; this is for catching up after a reconnect.
+        """
+        items = bus.since(since, limit=limit)
+        status = bus.status()
+        return {"ok": True, "events": items,
+                "cursor": items[-1]["id"] if items else since,
+                "buffered": status["buffered"],
+                "watcher": status["running"]}
+
+    @tool
+    def event_status() -> dict:
+        """Is the watcher running, how many events, how expensive is it."""
+        return {"ok": True, **bus.status()}
+
+    @tool
+    def state_yaml(window_id: str | None = None) -> dict:
+        """The current UI state as compact YAML -- the cheapest full read.
+
+        Fused: accessibility tree first, OCR only where the tree is silent.
+        One line per element, ids are directly usable in click_element /
+        type_text. About a quarter of the tokens of describe_screen's JSON
+        for the same screen.
+        """
+        state = brain.observe(window_id=window_id)
+        return {"ok": True, "yaml": state.get("yaml"),
+                "seq": state.get("seq"),
+                "elements": len(state.get("elements") or []),
+                "app": state.get("app"),
+                "popups": state.get("popups") or []}
+
+    @tool
+    def atspi_tree(window_id: str | None = None,
+                   max_nodes: int = 120) -> dict:
+        """Native accessibility tree of a window: exact roles, names, boxes.
+
+        Use it to find a control the OCR could not read (a canvas, an icon
+        button, a form field). `available: false` means the app exposes no
+        accessibility -- fall back to OCR/describe_screen.
+        """
+        from . import atspi as atspi_mod
+
+        if not atspi_mod.available():
+            return {"ok": False, **atspi_mod.status(),
+                    "hint": "no accessibility bus; use describe_screen"}
+        target = None
+        if window_id:
+            target = next((w for w in wins.list() if w["id"] == window_id), None)
+            if target is None:
+                return {"ok": False, "error": f"no window {window_id}"}
+        else:
+            target = next((w for w in wins.list() if w.get("active")), None)
+        nodes = atspi_mod.tree(window=target, max_nodes=max_nodes)
+        return {"ok": True, "window": (target or {}).get("title"),
+                "count": len(nodes), "nodes": nodes}
+
+    @tool
+    def brain_status() -> dict:
+        """What the brain has learned: model, weights, pending questions."""
+        return brain.status()
+
+    @tool
+    def brain_teach(goal: str, steps: list[dict], note: str = "",
+                    success: bool = True) -> dict:
+        """Correct the brain directly: save a plan AND move its weights.
+
+        Use this when you know the right way and the brain kept getting it
+        wrong. The plan becomes a replayable skill for that goal, and the
+        weight edit biases future similar goals toward it (or away, with
+        success=false). This is the explicit "big model edits the small
+        model" hook.
+        """
+        return brain.teach(goal, steps, note=note, success=success)
+
+    @tool
+    def brain_weight_edit(feature: str, value: float) -> dict:
+        """Set one policy weight directly, e.g. ('intent:post', 2.0).
+
+        Features are readable: w:<word>, intent:<verb>, site:<name>,
+        s:<strategy word>, site_match, overlap. brain_status lists the top
+        weights so you can see what it currently believes.
+        """
+        return brain.weights.edit(feature, value)
+
+    @tool
+    def brain_train(action: str = "status", steps: int = 200,
+                    adapter: str | None = None, export_path: str | None = None) -> dict:
+        """Inspect or run the weight-editing pipeline for the local model.
+
+        The 135M model's decisions are recorded as traces (goal, on-screen
+        labels, chosen action, whether it worked); `finetune` trains a LoRA
+        adapter on those traces on this CPU, and `install` converts it to
+        GGUF and points the daemon at it. `status` reports how many verified
+        examples exist and which dependencies are present.
+
+        action: status | export | finetune | install.
+        """
+        from . import training as training_mod
+
+        if action == "export":
+            return training_mod.export(Path(export_path) if export_path else None)
+        if action == "finetune":
+            return training_mod.train_async(steps=steps)
+        if action == "install":
+            return training_mod.install_lora(adapter)
+        if action == "training_status":
+            return training_mod.training_status()
+        return training_mod.status()
 
     return registry

@@ -7,6 +7,146 @@ plan: capture, tile-level change detection, OCR, an icon/button detector, and a
 layer (XTEST pointer/keyboard, clipboard, window management, allowlisted app
 launch) and a small memory tier (skills, observations, per-tool stats).
 
+## The brain, the event bus and the fast perception path (2026-11-30)
+
+This is the version that stops being a toolbox and starts being a subagent.
+Four changes, each measured on this box.
+
+### 1. `do(goal)` runs the whole flow
+
+The agent gives an outcome, not a click sequence:
+
+```python
+do("post the reel /home/damon/Videos/clip.mp4 to instagram",
+   caption="behind the scenes")
+```
+
+and gets one report: `{ok, summary, steps, screen}`. Three decision tiers,
+cheapest first:
+
+1. **reflex** -- a matching flow milestone (`flows.py`), a learned skill, or a
+   label named in the request. Milliseconds, no model.
+2. **local model** -- SmolLM2-135M-Instruct (Q4_K_M, 101 MB) loaded
+   **in-process** by llama.cpp. No Ollama, no second daemon, no port. Load is
+   300-400 ms, generation 380-570 ms, and the model unloads after 120 s idle
+   so an unused daemon costs 0 MB. Decoding is grammar-constrained to a JSON
+   schema whose `target` enum is the labels actually on screen: a 135M model
+   cannot reliably copy a label from prose, but it can reliably choose among
+   seven tokens it is forced to pick from -- so an invented button is not
+   rejected afterwards, it is ungeneratable.
+3. **the agent** -- when neither tier can make progress, the task stops and
+   reports. That is the design: a wrong click on a logged-in site is worse
+   than a question.
+
+### 2. It reports instead of waiting to be asked
+
+`events.py` runs a supervisor thread sampling the cheap signals (window
+census 0.7 s, tile diff 1.2 s, AT-SPI alerts) and turns transitions into
+events: `window_open`, `window_close`, `focus`, `popup`, `screen_change`,
+`task_done`, `needs_guidance`. Every tool result carries the ones you have not
+seen in its `events` block, and `next_event(timeout_s)` blocks until one
+arrives. A popup is pushed with its buttons as ids; nothing has to poll
+`popups()` again, and an agent that is idle still learns the brain is stuck.
+
+`do` returning `needs_guidance` and `guide(task_id, "click Allow")` resume the
+same task from the same screen. The answer is stored -- keyed by the popup's
+own text or by the goal -- so the next occurrence is handled reflexively.
+
+### 3. Perception: accessibility tree first, OCR only when needed
+
+`atspi.py` reads the native AT-SPI2 tree (role, name, exact bounds, actions).
+Measured: 55 ms for a 67-node panel walk, 100-230 ms for Firefox -- against
+0.5-8 s for one tesseract pass. `uistate.fuse` keeps the tree node and drops
+the OCR line it explains, so OCR runs only when the tree is poor (<12 named
+nodes: canvas, video, apps with accessibility off).
+
+Live numbers, 1920x1080, Firefox on example.com:
+
+| read | before | now |
+|---|---|---|
+| `state_yaml` (same screen) | 5.3 s | 0.19-0.35 s |
+| tokens for that state | 436 (`describe_screen` JSON) | 234 (YAML) |
+
+`state_yaml` returns one line per element (`id: "label" [flags]`, `c`
+clickable, `e` editable, `f` focused, `x` checked, `u` OCR/untrusted) plus
+window, focus and popup context. `uistate.compress` quantises pixel-only
+regions to an 8-permille grid; `uistate.StateRing` keeps the last 12 states so
+a caller can ask for a delta instead of a screen.
+
+**Concurrency fix that mattered more than any of the above**: FastMCP 1.26
+calls a synchronous tool function *directly on the event loop*, so one 20 s
+task made the whole daemon unreachable (three concurrent `event_status`
+probes each timed out at 6 s). Tool bodies now run in a worker thread; the
+same load answers in 161 ms worst case. A blocking `next_event` is only
+possible because of this.
+
+### 4. It learns, with the weights it actually has
+
+Every finished task updates `brain_weights.json`: a logistic policy over
+readable features (`intent:post`, `site:instagram`, `w:reel`, `site_match`,
+skill win-rate) trained online from outcomes. `brain_status` shows the top
+weights, `brain_weight_edit(feature, value)` sets one directly, and
+`brain_teach(goal, steps, note)` saves a verified plan as a skill *and* moves
+the weights toward it -- the "big model corrects the small model" loop.
+
+**Two real weight edits, both on this box:**
+
+* the routing policy above (a few hundred floats, updated per outcome);
+* **LoRA on the 135M model itself.** `training.py` records every verified
+  decision (goal, on-screen labels, chosen action, whether it worked) into
+  `brain_traces.jsonl`, renders it with the *same* prompt builder the runtime
+  uses, and fine-tunes rank-8 LoRA on CPU (torch + peft). `brain_train`
+  exports the dataset, starts training, and converts the adapter to GGUF with
+  llama.cpp's converter; `SMARTCOMP_BRAIN_LORA` then loads it next to the
+  base weights. Verified end to end: 36 traces -> 4 LoRA steps (loss 3.17 ->
+  3.09) -> `adapter.gguf` -> loaded by inference in 851 ms.
+
+**Honest scope**: this edits a 135M model's weights, not a frontier model's --
+that is what fits here. Training is CPU, minutes per run, offline; a bad
+adapter is one env var away from being ignored because the base GGUF is never
+rewritten. Also honest: the Instagram flow has not been executed against a
+live logged-in account -- the composer labels are what those surfaces have
+shipped, and the escalation path covers the rest.
+
+### Mirage is gone
+
+`vision.py` no longer loads the Cactus Mirage VLM. Explaining a screen is now
+the local text model reading the fused state (`explain_screen`), which keeps
+the ids and roles that made the answer actionable; without the model it
+returns the state itself with `source: "state"`. The `cactus-compute`
+dependency and its ~200 MB are no longer part of the daemon.
+
+### New tools
+
+`do`, `guide`, `next_event`, `events`, `event_status`, `state_yaml`,
+`atspi_tree`, `brain_status`, `brain_teach`, `brain_weight_edit`, `brain_train`
+(70 tools total).
+
+Env: `SMARTCOMP_BRAIN=0`, `SMARTCOMP_LLM=0`,
+`SMARTCOMP_BRAIN_MODEL_PATH` (drop in a 360M / 0.5B / FunctionGemma GGUF),
+`SMARTCOMP_BRAIN_CTX` (512), `SMARTCOMP_BRAIN_THREADS` (2),
+`SMARTCOMP_BRAIN_IDLE` (120 s unload), `SMARTCOMP_BRAIN_LORA`,
+`SMARTCOMP_EVENTS=0`, `SMARTCOMP_EVENT_POLL`, `SMARTCOMP_SCREEN_POLL`,
+`SMARTCOMP_BRAIN_MAX_STEPS`, `SMARTCOMP_BRAIN_STALL`.
+
+### Why this model (measured, not guessed)
+
+| candidate | weights | RSS in-process | fits 200 MB | action choice |
+|---|---|---|---|---|
+| **SmolLM2-135M Q4_K_M** | 101 MB | **157 MB** | yes | 4/6 with enum+few-shot |
+| SmolLM2-360M Q4 | 220 MB | ~300 MB | no | better, untested here |
+| FunctionGemma-270M | 250 MB+ | ~330 MB | no | purpose-built for tool calls |
+| Qwen2.5-0.5B Q4 | 350 MB | ~500 MB | no | 72% tool-call rate in a CPU benchmark |
+
+The 135M is the only tier that stays under the budget once process overhead
+is counted -- and `use_mmap=False` is what makes that true (mmap counted
+250 MB of page cache against RSS). Its weak spot is prose: asked to explain a
+screen it answered `qterminal qterminal qterminal` in 4.5 s, so
+`explain_screen` is now a deterministic read of the same state. Buttons are a
+classification problem, and it does that one acceptably when the enum comes
+from the accessibility tree. If the RAM budget ever moves, the 360M/0.5B GGUF
+is a path change in `SMARTCOMP_BRAIN_MODEL_PATH`.
+
 ## Availability
 
 Free forever — fully public and free, built on the open tools available on the
