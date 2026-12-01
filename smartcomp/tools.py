@@ -51,6 +51,11 @@ def _skillbook():
     return _lazy("skillbook")
 
 
+def _gaze():
+    """The continuous observer singleton (gaze.py)."""
+    return _lazy("gaze").shared()
+
+
 # Heavy optional subsystems imported on demand, not at daemon startup:
 # media (yt-dlp/ffmpeg), sessions (Xvfb), skillbook, vision (Mirage).
 from . import popups as popups_mod  # noqa: E402  (cheap, used by every action report)
@@ -484,7 +489,7 @@ _ACTIONS_NEEDING_SCREEN = frozenset({
     # perception: pixels must show the desktop, not a lock screen
     "get_changes", "find", "read_window", "read_region", "wait_for_change",
     "screen_state", "screenshot", "describe_screen", "explain_screen",
-    "popups", "watch_popups", "state_yaml", "atspi_tree",
+    "popups", "watch_popups", "state_yaml", "atspi_tree", "live_screen",
     # the brain drives the desktop, so it must run where the desktop is
     "do", "guide",
     # input: XTEST events go to the lock screen's grab while locked
@@ -541,6 +546,11 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     bus = events_mod.bus()
     bus.bind(wins, perception)
     bus.start()
+    # Continuous attention: 15 FPS while actions are in flight, idle rate
+    # otherwise. Started by serve() (a library/test build has no display to
+    # watch); tools use it for click verification and the live pulse.
+    _gaze().attach(pointer=inp.position, bus=bus,
+                   elements=lambda: perception.elements.snapshot())
     brain = brain_mod.configure(registry, memory, wins, perception, bus)
 
     def _agent_display_call(fn, args, kwargs) -> tuple[dict | None, str | None]:
@@ -984,6 +994,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             "locked": locked,
             "route": ("agent display" if locked and config.auto_session_enabled()
                       and not lock_mod.host_display_isolated() else "host"),
+            "attention": _gaze().status(),
             "stats": perception.last_stats,
         }
 
@@ -1082,8 +1093,13 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             # Blank spot: the point in the active window maximally far from
             # every element center. Computed here, never by the LLM.
             at = _blank_spot(wins, perception)
+        gaze = _gaze()
+        gaze.touch(3.0)
+        trace = gaze.begin(point=at) if gaze.running() else None
         inp.click(*_px(perception, at[0], at[1]), button="right")
         result = {"ok": True, "right_clicked": at, "button": "right"}
+        if trace is not None:
+            result["verified"] = gaze.verify(trace)
         return _report_delta(perception, result, at=at) if report else result
 
     @tool
@@ -1105,9 +1121,23 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             return err
         click_b = _click_box(perception, el)
         cx, cy = _center(click_b)
+        gaze = _gaze()
+        # Watch at 15 FPS across the press so the click can be proved, not
+        # assumed: pointer inside the target, pixels changed there, and the
+        # target's colour moved (press highlight / disabled state).
+        gaze.touch(3.0)
+        trace = gaze.begin(box=click_b, point=[cx, cy]) if gaze.running() else None
         inp.click(*_px(perception, cx, cy), button=button, count=count)
         result = {"ok": True, "clicked": _describe(el),
                   "hit_box": click_b, "button": button, "count": count}
+        if trace is not None:
+            verdict = gaze.verify(trace)
+            result["verified"] = verdict
+            if not verdict.get("changed"):
+                result["landed"] = False
+                result["hint"] = verdict.get("note")
+            elif verdict.get("near_target"):
+                result["landed"] = True
         return _report_delta(perception, result, at=[cx, cy]) if report else result
 
     @tool
@@ -1211,6 +1241,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             on = _describe(el)
             at = [x, y]
         px = _px(perception, x, y) if x is not None and y is not None else (None, None)
+        _gaze().touch(2.0)
         inp.scroll(ticks, axis=axis, x=px[0], y=px[1])
         result: dict = {"ok": True, "amount": ticks, "axis": axis}
         if on:
@@ -1244,6 +1275,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             time.sleep(0.1)
             typed_into = _describe(el)
             at = [cx, cy]
+        _gaze().touch(2.0)
         inp.type_text(text)
         result = {"ok": True, "chars": len(text)}
         if typed_into:
@@ -1260,6 +1292,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         `changed` can be partial during a navigation or animation --
         wait_for_change is the tool for the settled state.
         """
+        _gaze().touch(2.0)
         inp.key(combo)
         result = {"ok": True, "keys": combo}
         return _report_delta(perception, result) if report else result
@@ -1854,6 +1887,35 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     def event_status() -> dict:
         """Is the watcher running, how many events, how expensive is it."""
         return {"ok": True, **bus.status()}
+
+    @tool
+    def live_screen(since_ms: int = 1500) -> dict:
+        """What continuous attention has seen in the last moments.
+
+        The daemon watches the screen at 15 FPS while work is active (2 FPS
+        idle), tracking the pointer, the colour under it and the bounding box
+        of every change. This returns that pulse: where the pointer is, which
+        control it is over, whether the screen is still moving, the last
+        change age, and the change boxes from the last `since_ms`. Use it
+        instead of a screenshot to answer "is it still loading?" or "did the
+        page react?" -- and note click_element already returns the same
+        evidence as `verified`.
+        """
+        gaze = _gaze()
+        if not gaze.running():
+            return {"ok": False, "running": False,
+                    "hint": "continuous attention is off (SMARTCOMP_GAZE=0)"}
+        window = max(0, min(int(since_ms), 60_000)) / 1000.0
+        samples = gaze.since(time.time() - window)
+        changes = [{"age_ms": int((time.time() - s["t"]) * 1000),
+                    "box": s.get("rect"), "full": s.get("full")}
+                   for s in samples
+                   if (s.get("tiles") or s.get("full")) and not s.get("baseline")]
+        return {"ok": True, "running": True, **gaze.pulse(),
+                "window_ms": int(window * 1000),
+                "frames": len(samples),
+                "changes": changes[-6:],
+                "change_count": len(changes)}
 
     @tool
     def state_yaml(window_id: str | None = None) -> dict:

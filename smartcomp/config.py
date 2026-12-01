@@ -159,6 +159,11 @@ def events_enabled() -> bool:
     return smartcomp_on("SMARTCOMP_EVENTS", True)
 
 
+def gaze_enabled() -> bool:
+    """SMARTCOMP_GAZE=0 stops the continuous 15 FPS observer (battery/CPU)."""
+    return smartcomp_on("SMARTCOMP_GAZE", True)
+
+
 # -- the brain ---------------------------------------------------------------
 # The model is loaded in-process by llama.cpp (local_llm.py). No Ollama, no
 # second daemon, no port: a 135M Q4 GGUF is 101 MB of weights and measured

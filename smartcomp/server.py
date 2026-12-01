@@ -404,8 +404,10 @@ def _install_fast_shutdown() -> None:
         logging.getLogger("smartcomp.server").info("signal %s: exiting", signum)
         try:
             from . import events as events_mod
+            from . import gaze as gaze_mod
 
             events_mod.bus().stop()
+            gaze_mod.shared().stop()
         except Exception:
             pass
 
@@ -441,6 +443,10 @@ def serve(perception: Perception | None = None) -> None:
     installed = install_premade(memory)
     log.info("pre-made skills installed: %d", installed["installed"])
     _mcp, app = build_app(perception, memory, display)
+    from . import gaze as gaze_mod
+
+    attention = gaze_mod.shared().start()
+    log.info("continuous attention: %s", attention)
     log.info("MCP listening on http://%s:%d/mcp", config.MCP_HOST, config.MCP_PORT)
     log.info("token file: %s", config.token_path())
     uvicorn.run(app, host=config.MCP_HOST, port=config.MCP_PORT, log_level="warning")

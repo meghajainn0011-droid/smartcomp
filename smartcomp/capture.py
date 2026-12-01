@@ -46,21 +46,38 @@ class Capturer:
         self._tw = config.LOGICAL_W // self._cols
         self._th = config.LOGICAL_H // self._rows
 
-    def capture(self) -> Frame:
+    def capture(self, native: bool = True) -> Frame:
+        """One grab, downscaled for reasoning.
+
+        `native=False` skips the full-resolution copy that OCR and detection
+        need. The continuous observer (gaze.py) runs 15 times a second and
+        only reads the 960x540 frame plus the pointer colour, so it would
+        otherwise copy 6 MB of 1080p pixels 15 times a second for nothing.
+        """
         t0 = time.perf_counter()
         raw = self._sct.grab(self._sct.monitors[1])
-        native = np.asarray(raw, dtype=np.uint8)[:, :, :3].copy()
-        if native.shape[1] != config.LOGICAL_W or native.shape[0] != config.LOGICAL_H:
-            small = cv2.resize(
-                native, (config.LOGICAL_W, config.LOGICAL_H), interpolation=cv2.INTER_AREA
-            )
+        view = np.asarray(raw, dtype=np.uint8)[:, :, :3]
+        if native:
+            full = view.copy()
+            if full.shape[1] != config.LOGICAL_W or full.shape[0] != config.LOGICAL_H:
+                small = cv2.resize(
+                    full, (config.LOGICAL_W, config.LOGICAL_H), interpolation=cv2.INTER_AREA
+                )
+            else:
+                small = full
         else:
-            small = native
+            full = np.empty((0, 0, 3), dtype=np.uint8)
+            if view.shape[1] != config.LOGICAL_W or view.shape[0] != config.LOGICAL_H:
+                small = cv2.resize(
+                    view, (config.LOGICAL_W, config.LOGICAL_H), interpolation=cv2.INTER_AREA
+                )
+            else:
+                small = view.copy()  # the mss buffer is reused next grab
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         return Frame(
             gray=gray,
             bgr=small,
-            native=native,
+            native=full,
             source_size=(raw.width, raw.height),
             capture_ms=(time.perf_counter() - t0) * 1000.0,
         )

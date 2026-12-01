@@ -2786,5 +2786,162 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertIn("trace", out["error"])
 
 
+class _FakeFrame:
+    def __init__(self, bgr=None, color=(0, 0, 0)):
+        if bgr is None:
+            bgr = np.zeros((540, 960, 3), np.uint8)
+            bgr[:, :] = color
+        self.bgr = bgr
+        self.gray = self.bgr[:, :, 0]
+        self.native = self.bgr
+        self.source_size = (1920, 1080)
+        self.capture_ms = 1.0
+
+
+class _FakeCapturer:
+    """Enough of Capturer for the gaze loop, driven by a scripted tile list."""
+
+    def __init__(self, tiles=None, color=(0, 0, 255)):
+        self.tiles = list(tiles or [])
+        self.native_size = (1920, 1080)
+        self.color = color
+        self.captures = 0
+
+    def capture(self, native=True):
+        self.captures += 1
+        return _FakeFrame(color=self.color)
+
+    def diff(self, frame):
+        class D:
+            pass
+
+        d = D()
+        d.tiles = list(self.tiles)
+        d.full = False
+        d.ms = 1.0
+        return d
+
+    def tile_rect(self, index):
+        r, c = divmod(index, config.GRID_COLS)
+        return c * 60, r * 60, 60, 60
+
+    def grab_rect(self, x, y, w, h):
+        return np.full((7, 7, 3), self.color, np.uint8)
+
+
+class TestGaze(unittest.TestCase):
+    """Continuous attention: frames, colour, changes and click proof."""
+
+    def _gaze(self, tiles=None, color=(0, 0, 255), pointer=(960, 540)):
+        from smartcomp import gaze as gaze_mod
+
+        g = gaze_mod.Gaze(capturer=_FakeCapturer(tiles, color),
+                          pointer=lambda: pointer)
+        return g
+
+    def test_a_tick_yields_pointer_colour_and_change_box(self):
+        # Tile index 100 is row 6, col 4 of the 16x9 grid.
+        g = self._gaze(tiles=[100], color=(0, 0, 255))
+        g._tick()
+        s = g.sample()
+        self.assertEqual(s["p"], [500, 500])
+        self.assertEqual(s["c"], "#ff0000")  # BGR red -> hex is RGB
+        self.assertEqual(s["tiles"], 1)
+        self.assertEqual(s["rect"], [240, 360, 60, 60])
+
+    def test_verify_proves_a_change_inside_the_target(self):
+        g = self._gaze()
+        g._tick()
+        trace = g.begin(box=[200, 300, 200, 100], point=[300, 350])
+        # A later frame reports a change whose box overlaps the target.
+        g._samples.append({"t": time.time() + 0.001, "tiles": 3, "full": False,
+                           "rect": [240, 360, 60, 60], "p": [300, 350],
+                           "c": "#00aaff", "ms": 1.0})
+        verdict = g.verify(trace, timeout=0.1)
+        self.assertTrue(verdict["changed"])
+        self.assertTrue(verdict["near_target"])
+        self.assertTrue(verdict["pointer_inside"])
+
+    def test_verify_reports_a_change_elsewhere_as_not_the_target(self):
+        g = self._gaze()
+        g._tick()
+        trace = g.begin(box=[10, 10, 50, 50], point=[30, 30])
+        g._samples.append({"t": time.time() + 0.001, "tiles": 2, "full": False,
+                           "rect": [700, 400, 120, 60], "p": [30, 30],
+                           "c": "#000000", "ms": 1.0})
+        verdict = g.verify(trace, timeout=0.1)
+        self.assertTrue(verdict["changed"])
+        self.assertFalse(verdict["near_target"])
+
+    def test_verify_says_so_when_nothing_happened(self):
+        g = self._gaze()
+        g._tick()
+        trace = g.begin(box=[100, 100, 40, 40], point=[120, 120])
+        verdict = g.verify(trace, timeout=0.05)
+        self.assertFalse(verdict["changed"])
+        self.assertIn("no visible change", verdict["note"])
+
+    def test_colour_shift_is_a_state_change(self):
+        g = self._gaze(color=(0, 0, 255))
+        trace = g.begin(point=[500, 500])       # red before
+        g._capturer.color = (0, 0, 0)           # black after (disabled)
+        verdict = g.verify(trace, timeout=0.01)
+        self.assertTrue(verdict["color_changed"])
+        self.assertEqual(verdict["color_before"], "#ff0000")
+
+    def test_loop_start_is_bounded_and_writes_no_frames(self):
+        g = self._gaze()
+        out = g.start()
+        self.assertTrue(out["ok"])
+        g.touch(1.0)
+        deadline = time.time() + 2.0
+        while g.status()["frames"] < 3 and time.time() < deadline:
+            time.sleep(0.05)
+        g.stop()
+        status = g.status()
+        self.assertGreaterEqual(status["frames"], 3)
+        self.assertEqual(status["frames_on_disk"], 0)
+        self.assertGreater(status["fps"], 0)
+
+    def test_hover_names_the_control_under_the_pointer(self):
+        g = self._gaze(pointer=(960, 540))  # native px -> [500, 500] permille
+        g.attach(elements=lambda: [{"id": "e1", "k": "a", "r": "push button",
+                                    "n": "Run", "b": [400, 200, 200, 300]}])
+        g._gap = 0
+        g._hover_ts = 0
+        g._tick()
+        hover = g.hover()
+        self.assertEqual(hover["id"], "e1")
+        self.assertEqual(hover["text"], "Run")
+
+    def test_registry_snapshot_is_safe_while_perception_writes(self):
+        # The 15 FPS reader iterates the registry from another thread; an
+        # unlocked snapshot raised "dictionary changed size during iteration".
+        from smartcomp.elements import ElementRegistry
+
+        reg = ElementRegistry()
+        stop = threading.Event()
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                reg.register({"k": "t", "b": [i % 900, i % 500, 40, 12],
+                              "x": f"line {i}"})
+                if i % 7 == 0:
+                    for eid in list(reg)[:5]:
+                        reg.pop(eid, None)
+                i += 1
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        try:
+            for _ in range(2000):
+                reg.snapshot()
+        finally:
+            stop.set()
+            t.join(2)
+        self.assertFalse(t.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

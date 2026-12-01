@@ -27,6 +27,7 @@ Nothing here touches X, so it is fully unit-testable.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import MutableMapping
@@ -128,6 +129,11 @@ class ElementRegistry(MutableMapping):
         # id -> (element, removed_at). An id the agent still holds resolves
         # here even after the element was deleted or re-hashed.
         self._recent: OrderedDict[str, tuple[dict, float]] = OrderedDict()
+        # The continuous observer (gaze.py) reads this registry from its own
+        # thread while perception rewrites it; an unlocked iteration would
+        # raise "dictionary changed size during iteration" mid-capture.
+        # Re-entrant because merge() calls register().
+        self._lock = threading.RLock()
 
     # -- identity index ---------------------------------------------------
 
@@ -180,6 +186,10 @@ class ElementRegistry(MutableMapping):
         Returns the stored element (which may not be the argument if a live
         record was updated in place), with `el["id"]` set to its stable id.
         """
+        with self._lock:
+            return self._register(el)
+
+    def _register(self, el: dict) -> dict:
         key = self._key(el)
         cx, cy = center(el.get("b") or [0, 0, 0, 0])
 
@@ -219,8 +229,9 @@ class ElementRegistry(MutableMapping):
         """The stored form of this observation, live or recently deleted."""
         key = self._key(el)
         cx, cy = center(el.get("b") or [0, 0, 0, 0])
-        return self._nearest(key, cx, cy, MATCH_RADIUS) or \
-            self._nearest_recent(key, cx, cy, MATCH_RADIUS)
+        with self._lock:
+            return self._nearest(key, cx, cy, MATCH_RADIUS) or \
+                self._nearest_recent(key, cx, cy, MATCH_RADIUS)
 
     def resolve(self, eid: str) -> dict | None:
         """Live element for `eid`, recovering a stale id by identity.
@@ -230,6 +241,10 @@ class ElementRegistry(MutableMapping):
         is returned (returning `None` here is what made agents loop on the
         same id forever); with several, the one nearest the old position wins.
         """
+        with self._lock:
+            return self._resolve(eid)
+
+    def _resolve(self, eid: str) -> dict | None:
         el = self._items.get(eid)
         if el is not None:
             return el
@@ -254,7 +269,9 @@ class ElementRegistry(MutableMapping):
         partial: list[dict] = []
         if not needle:
             return exact, partial
-        for el in self._items.values():
+        with self._lock:
+            items = list(self._items.values())
+        for el in items:
             text = normalise(label_of(el))
             if not text:
                 continue
@@ -280,6 +297,11 @@ class ElementRegistry(MutableMapping):
         OCR-read popup the tree could not describe is not thrown away merely
         because it was filtered out by fusion.
         """
+        with self._lock:
+            return self._merge(elements, prune_rect, prune_kinds)
+
+    def _merge(self, elements: list[dict], prune_rect: list[int] | None,
+               prune_kinds: set[str] | None) -> int:
         seen: set[str] = set()
         for el in elements:
             if not isinstance(el, dict) or "b" not in el:
@@ -321,7 +343,8 @@ class ElementRegistry(MutableMapping):
             self._recent.popitem(last=False)
 
     def snapshot(self) -> list[dict]:
-        return list(self._items.values())
+        with self._lock:
+            return list(self._items.values())
 
     # -- mapping interface -----------------------------------------------
 
@@ -338,11 +361,12 @@ class ElementRegistry(MutableMapping):
         self.register(el)
 
     def __delitem__(self, eid: str) -> None:
-        el = self._items.pop(eid, None)
-        if el is None:
-            raise KeyError(eid)
-        self._index_discard(self._key(el), eid)
-        self._remember(el)
+        with self._lock:
+            el = self._items.pop(eid, None)
+            if el is None:
+                raise KeyError(eid)
+            self._index_discard(self._key(el), eid)
+            self._remember(el)
 
     def __iter__(self):
         return iter(list(self._items))

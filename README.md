@@ -7,6 +7,42 @@ plan: capture, tile-level change detection, OCR, an icon/button detector, and a
 layer (XTEST pointer/keyboard, clipboard, window management, allowlisted app
 launch) and a small memory tier (skills, observations, per-tool stats).
 
+## Continuous attention: 15 FPS eyes and proof that a click landed (2026-12-01)
+
+Until now every perception path was pull-based: pixels were captured only when
+a tool asked. That is exactly backwards for computer use, where the interesting
+thing happens between the click and the next call. `gaze.py` adds one
+background thread that watches continuously:
+
+- **15 FPS while work is active** (`click_element`, typing, keys, scroll and
+every brain step call `touch()`), **2 FPS idle** so an unused daemon costs
+almost nothing. Measured on this box: 24-25 FPS instantaneous during a task
+burst, 2.2 FPS at rest.
+- **No frame backlog.** A tick grabs, diffs, samples and drops the frame. The
+history is a bounded ring of ~900 compact samples (pointer, colour hex,
+changed-tile count and bounding box) -- about 60 s of attention with no image
+retained and nothing written to disk (`frames_on_disk: 0`).
+- **Click verification, not assumption.** `click_element` returns
+`verified: {changed, near_target, pointer_inside, color_before, color_after,
+color_changed, frames, latency_ms}`. `near_target` requires the changed tiles
+to overlap the button actually clicked, so a clock ticking elsewhere cannot be
+mistaken for success. Live run: address bar click -> `changed: true`,
+`near_target: true`, `pointer_inside: true`, `latency_ms: 340`, `frames: 4`.
+When nothing moves the result says so (`landed: false` plus a hint) instead of
+reporting a blind click as done.
+- **Colour as state.** The colour under the target is sampled before and after
+the press, so a disabled/greyed control, a press highlight or an enabled state
+is visible to the agent as data (`color_changed`).
+- **`live_screen(since_ms)`** returns the current pulse: pointer, hovered
+control (id + label), whether the screen is still moving, the age of the last
+change, and the recent change boxes -- the cheap answer to "is it still
+loading?". A settled screen also pushes a `screen_settled` event.
+
+Memory: the daemon sits at **~183 MB RSS** with attention running idle at
+2 FPS (177 MB with attention disabled), under the 200 MB budget. The loop
+deliberately never OCRs or runs the detector: `Capturer.capture(native=False)`
+skips the 1080p copy, so a 15 FPS tick allocates only the logical frame.
+
 ## The brain, the event bus and the fast perception path (2026-11-30)
 
 This is the version that stops being a toolbox and starts being a subagent.

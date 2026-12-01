@@ -312,10 +312,14 @@ class Bus:
         self._saw_frame = True
         if not (diff.full or diff.tiles):
             return
+        # `seq` used to reference an undefined `perception`, so this whole
+        # emit raised NameError inside the watcher's try block: the screen
+        # signal was silently never published. Read the bound perception
+        # instead, and stay correct when there is none (tests, sessions).
         self.emit("screen_change", full=bool(diff.full),
                   tiles=len(diff.tiles),
                   pct=round(len(diff.tiles) / 144 * 100),
-                  seq=perception.seq)
+                  seq=getattr(self._perception, "seq", None))
 
 
 _BUS: Bus | None = None

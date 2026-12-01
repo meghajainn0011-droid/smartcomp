@@ -431,6 +431,15 @@ class Brain:
         learned = self._learned_for(task.goal) if not task.guidance else None
 
         for step_no in range(config.BRAIN_MAX_STEPS):
+            # A task is active work: hold the eyes at 15 FPS so each step's
+            # click is verified against frames taken during the press, not
+            # inferred from a single before/after screenshot.
+            try:
+                from . import gaze as gaze_mod
+
+                gaze_mod.shared().touch(5.0)
+            except Exception:
+                pass
             state = self.observe()
             task.state = state
             fingerprint = _fingerprint(state)
