@@ -78,7 +78,7 @@ def _write_endpoint_file(registry: dict) -> None:
         "docs": str(config.PROJECT_ROOT / "README.md"),
         "contract": (
             "call MCP tools directly (mcp__smartcomp__* or call_mcp_tool), "
-            "never curl/call.py/bash: address elements, not pixels (no "
+            "never curl/bash: prefer `sc` CLI or address elements, not pixels (no "
             "coordinate tools). Start with do(goal): the brain runs the whole "
             "flow and reports, or returns needs_guidance -- answer with "
             "guide(task_id, instruction). Smartcomp PUSHES changes: every "
@@ -222,6 +222,7 @@ def _install_resilient_session_handler() -> None:
             method = scope.get("method", "")
             session_id = _header(scope, sm.MCP_SESSION_ID_HEADER)
             json_only = not _accepts_event_stream(_header(scope, "accept"))
+            log.debug("MCP req method=%s sid=%s accept=%s", method, session_id, _header(scope, "accept"))
             live = self._server_instances.get(session_id) if session_id else None
 
             # A live session is handled by its own transport -- unless the
@@ -343,8 +344,8 @@ def build_app(perception: Perception, memory: Memory | None = None,
         "smartcomp",
         instructions=(
             "Desktop agent for this Linux box. Call the MCP tools directly "
-            "(mcp__smartcomp__* or call_mcp_tool) -- NEVER use bash, curl, "
-            "python call.py, or 'smartcomp once' to drive the desktop."
+            "(mcp__smartcomp__* or `sc` C CLI) -- NEVER use bash X11 wrappers, "
+            "curl, or 'smartcomp once' to drive the desktop."
             "\n\nSTART WITH do(goal). It is a whole agent, not a click: give "
             "it an outcome ('post the reel /path/x.mp4 to instagram, caption "
             "...') and its brain plans, drives the browser, handles popups "

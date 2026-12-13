@@ -79,7 +79,8 @@ def _pid_alive(pid: int) -> bool:
     return not (rparen != -1 and stat[rparen + 2 : rparen + 3] in ("Z", "X"))
 
 
-_PORT_BASE_OFFSET = 1         # main daemon is config.MCP_PORT; sessions follow_HEALTH_TIMEOUT = 40.0        # detector load on this 2-core box is ~20 s
+_PORT_BASE_OFFSET = 1         # main daemon is config.MCP_PORT; sessions follow
+_HEALTH_TIMEOUT = 40.0        # detector load on this 2-core box is ~20 s
 
 _mgr: "SessionManager | None" = None
 
@@ -211,9 +212,12 @@ class SessionManager:
         # Create the token NOW so session_endpoint()/connect works immediately,
         # without waiting for the daemon's lazy first read (HTTP 406 check).
         self.ensure_token(sdir)
+        from . import input as input_mod
+
         global_root = Path.home() / ".local" / "state" / "smartcomp"
         env = dict(os.environ, DISPLAY=display,
                    SMARTCOMP_OWNERS_DIR=str(global_root))
+        env.update(input_mod._a11y_env())
 
         logf = sdir / "daemon.log"
         def start(argv: list[str], use_env: dict | None = None, logfile: Path | None = None) -> int:

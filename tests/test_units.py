@@ -2943,5 +2943,91 @@ class TestGaze(unittest.TestCase):
         self.assertFalse(t.is_alive())
 
 
+class TestMultimodalFusion(unittest.TestCase):
+    """Multi-modal structure (YAML/JSON) + transient screenshot fusion."""
+
+    def test_dark_browser_fusion_json_yaml_and_refs(self):
+        import numpy as np
+        from smartcomp import apps as apps_mod, uistate
+        from smartcomp.elements import ElementRegistry
+
+        # Dark 960x540 frame with a bright accent button patch around [800..900, 100..200] permille
+        frame = np.full((540, 960, 3), 24, dtype=np.uint8)
+        frame[54:108, 768:864] = (255, 166, 62)  # BGR -> RGB (62, 166, 255)
+
+        els = [
+            {"id": "aaa11111", "k": "a", "r": "button", "n": "Create",
+             "b": [800, 100, 100, 100], "st": ["enabled"], "act": ["click"]},
+            {"id": "bbb22222", "k": "a", "r": "button", "n": "Publish",
+             "b": [900, 100, 80, 100], "st": ["enabled"], "act": ["click"]},
+        ]
+        state = {
+            "screen": [1920, 1080],
+            "app": {"name": "brave", "title": "YouTube Studio"},
+            "windows": [],
+            "popups": [],
+            "elements": els,
+        }
+        uistate.enrich_with_frame(
+            state, frame_bgr=frame, pointer=[850, 150],
+            recent_changes=["cursor entered e1"], fps_target=15,
+        )
+        self.assertEqual(state["theme_hint"], "dark")
+        self.assertEqual(state["surface_type"], "browser")
+        self.assertEqual(state["cursor"]["over_ref"], "e1")
+        self.assertEqual(state["frame_cleanup"], "immediate_delete_or_overwrite")
+        self.assertIsNone(state["blocker"])
+        self.assertEqual(els[0]["ref"], "e1")
+        self.assertIn("hovered", els[0]["st"])
+        self.assertEqual(els[0]["visual_check"]["source"], "dom+frame")
+        self.assertEqual(els[0]["visual_check"]["color_rgb"], [62, 166, 255])
+
+        reg = ElementRegistry()
+        for el in els:
+            reg.register(el)
+        reg.set_refs(els)
+        self.assertEqual(reg.resolve("e2")["id"], els[1]["id"])
+        self.assertEqual(reg.resolve("e2")["n"], "Publish")
+
+        mm = uistate.multimodal_json(state)
+        self.assertEqual(mm["fps_target"], 15)
+        self.assertEqual(mm["elements"][0]["ref"], "e1")
+        self.assertEqual(mm["elements"][0]["visual_check"]["color_rgb"], [62, 166, 255])
+
+        y = uistate.to_yaml(state)
+        self.assertIn("surface: browser (dark theme)", y)
+        self.assertIn("cursor: (850, 150) over [e1]", y)
+        self.assertIn('button "Create" [e1]', y)
+        self.assertIn("blocker: none", y)
+
+        self.assertEqual(
+            apps_mod.browser_accessibility_args("brave-browser"),
+            ["--force-renderer-accessibility"],
+        )
+        self.assertEqual(
+            apps_mod.browser_accessibility_args("brave-browser", ["--force-renderer-accessibility"]),
+            [],
+        )
+        self.assertEqual(apps_mod.browser_accessibility_args("firefox"), [])
+
+    def test_popup_occlusion_and_mismatch_flags_blocker(self):
+        import numpy as np
+        from smartcomp import uistate
+
+        frame = np.full((540, 960, 3), 240, dtype=np.uint8)
+        frame[10, 10] = (0, 0, 0)  # non-uniform > 3 std avoided? wait std<3 triggers mismatch
+        els = [{"id": f"id{i}", "k": "a", "r": "button", "n": f"B{i}",
+                "b": [200, 200, 120, 60], "st": ["enabled"]} for i in range(12)]
+        state = {
+            "app": {"name": "firefox", "title": "Page"},
+            "popups": [{"kind": "dialog", "title": "Sign in", "box": [180, 180, 200, 200]}],
+            "elements": els,
+        }
+        uistate.enrich_with_frame(state, frame_bgr=frame, pointer=[10, 10])
+        self.assertEqual(state["theme_hint"], "light")
+        self.assertTrue(els[0]["visual_check"]["occluded"])
+        self.assertEqual(state["blocker"], "tree_frame_mismatch")
+
+
 if __name__ == "__main__":
     unittest.main()

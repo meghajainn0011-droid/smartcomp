@@ -46,6 +46,8 @@ import uuid
 from . import atspi as atspi_mod
 from . import config
 from . import flows as flows_mod
+from . import native as native_mod
+from . import skillbook as skillbook_mod
 from . import uistate
 from . import weights as weights_mod
 
@@ -56,7 +58,7 @@ STOP_WORDS = {"the", "a", "an", "to", "on", "in", "of", "and", "then", "please",
               "my", "me", "for", "with", "it", "is", "at", "by", "from"}
 
 FILE_RE = re.compile(
-    r"(?:~|/)[\w./\- ()]+\.(?:mp4|mov|mkv|webm|avi|jpg|jpeg|png|gif|webp)\b", re.I)
+    r"(?:~|/)[\w./\- ()]+\.(?:mp4|mov|mkv|webm|avi|jpg|jpeg|png|gif|webp|pdf|csv|txt|zip)\b", re.I)
 URL_RE = re.compile(
     r"(https?://[^\s,;]+|www\.[^\s,;]+|"
     r"\b[\w-]+\.(?:com|org|net|io|in|co|ai|dev|app|me)\b[^\s,;]*)")
@@ -93,15 +95,15 @@ def parse_intent(goal: str) -> dict:
             site = name
             break
     verb = None
-    for candidate, words in (
-        ("post", ("post", "upload", "publish", "share")),
-        ("open", ("open ", "launch", "go to", "visit", "navigate")),
-        ("read", ("read", "what", "tell me", "describe", "explain", "summarize")),
-        ("click", ("click", "press", "tap")),
-        ("type", ("type ", "enter ")),
-        ("search", ("search", "find ")),
+    for candidate, pattern in (
+        ("post", r"\b(?:post|upload|publish|share)\b"),
+        ("open", r"(?:^|[;,->\n]|\bthen\b|\band\b)\s*(?:open|launch|start|go\s+to|goto|visit|navigate)\b"),
+        ("read", r"(?:^|[;,->\n]|\bthen\b|\band\b)\s*(?:read|what|tell\s+me|describe|explain|summarize)\b"),
+        ("click", r"\b(?:click|press|tap|follow|submit|apply)\b"),
+        ("type", r"\b(?:type|enter|write|fill|comment|reply)\b"),
+        ("search", r"\b(?:search|find)\b"),
     ):
-        if any(w in low for w in words):
+        if re.search(pattern, low):
             verb = candidate
             break
     caption = caption_match.group(1).strip() if caption_match else (
@@ -209,6 +211,7 @@ class Task:
         self.guidance: list[str] = []
         self.stuck: str | None = None
         self.state: dict | None = None
+        self.milestone_index: int = 0
 
 
 class Brain:
@@ -228,7 +231,8 @@ class Brain:
     # -- public -----------------------------------------------------------
     def do(self, goal: str, file: str | None = None, caption: str | None = None,
            url: str | None = None, app: str | None = None,
-           wait_s: float = 120.0, reuse: bool = True) -> dict:
+           profile: str | None = None, wait_s: float = 120.0,
+           reuse: bool = True) -> dict:
         """Run a whole goal. One call in, one report out (or a question)."""
         intent = parse_intent(goal)
         if file:
@@ -239,6 +243,8 @@ class Brain:
             intent["url"] = url
         if app:
             intent["app"] = app
+        if profile:
+            intent["profile"] = profile
         task = Task(goal, intent)
         if not self._lock.acquire(timeout=max(0.1, wait_s)):
             self._await_guidance(task, "another brain task is running")
@@ -247,6 +253,7 @@ class Brain:
             result = self._run(task)
         finally:
             self._lock.release()
+            config.trim_heap()
         task.result = result
         task.done.set()
         self._last = {"task_id": task.id, "goal": goal,
@@ -278,6 +285,7 @@ class Brain:
             result = self._run(task)
         finally:
             self._lock.release()
+            config.trim_heap()
         task.result = result
         task.done.set()
         return result
@@ -314,18 +322,21 @@ class Brain:
 
     # -- observation ------------------------------------------------------
     def observe(self, detect: bool = False,
-                window_id: str | None = None) -> dict:
+                window_id: str | None = None,
+                app: str | None = None) -> dict:
         """One fused, compact view of the screen: the brain's whole world.
 
-        `window_id` reads a specific window instead of the active one; the
-        accessibility walk and the OCR filter both follow it, so a caller can
-        ask about a background window without stealing focus.
+        `window_id` or `app` scopes perception to that specific window instead
+        of whatever other window happens to sit beside it, so callers never need
+        to maximize windows to stay accurate.
         """
         windows = self.wins.list()
         active = next((w for w in windows if w.get("active")), None)
         if window_id:
             active = next((w for w in windows if w.get("id") == window_id),
                           active)
+        elif app:
+            active = self._window_for(app) or active
         nodes: list[dict] = []
         if active is not None and atspi_mod.available():
             try:
@@ -339,7 +350,20 @@ class Brain:
         # poor -- a canvas, a video, an app with accessibility off. This is
         # the single biggest speedup in the rewrite: a browser read drops
         # from seconds to ~0.2 s without losing a single actionable element.
-        rich_tree = len([n for n in nodes if n.get("n")]) >= 12
+        active_comm = ((active or {}).get("comm") or (active or {}).get("class") or "").lower()
+        is_browser = any(b in active_comm for b in ("firefox", "brave", "chromium", "chrome"))
+        doc_idx = next(
+            (i for i, n in enumerate(nodes)
+             if (n.get("r") or "").lower() in ("document web", "document frame")),
+            None,
+        )
+        if doc_idx is not None:
+            rich_tree = len([n for n in nodes[doc_idx + 1:] if n.get("n")]) >= 8
+        elif is_browser:
+            # Never skip page OCR/icons just because browser chrome top menus have 12+ labels.
+            rich_tree = False
+        else:
+            rich_tree = len([n for n in nodes if n.get("n")]) >= 12
         ocr, icons = [], []
         payload: dict = {}
         if not rich_tree or detect:
@@ -353,15 +377,40 @@ class Brain:
                     continue
                 (ocr if el.get("k") == "t" else icons).append(el)
         fused, fstats = uistate.fuse(nodes, ocr, icons)
-        # The fused list is the agent-facing truth, so it must live in the same
-        # registry that click_element resolves against. Skipping this is what
-        # made an id from explain_screen/state_yaml unclickable: the click
-        # path only knew OCR elements, while the tree supplied most of them.
-        store = getattr(self.perception, "elements", None)
-        if hasattr(store, "merge"):
-            store.merge(fused, prune_rect=self._screen_rect(active),
-                        prune_kinds={"a"})
         popups = self._popups_from_bus()
+        frame_bgr = None
+        frame_gray = None
+        frame = None
+        try:
+            capturer = getattr(self.perception, "capturer", None)
+            if capturer is not None and hasattr(capturer, "capture"):
+                frame = capturer.capture(native=False)
+                frame_bgr = getattr(frame, "bgr", None)
+                frame_gray = getattr(frame, "gray", None)
+        except Exception:
+            frame_bgr = None
+            frame_gray = None
+        if frame_bgr is not None and getattr(frame_bgr, "size", 0):
+            try:
+                self._merge_visual_pills(fused, frame_bgr, clip_rect=self._screen_rect(active),
+                                         frame_gray=frame_gray)
+            except Exception:
+                pass
+        pointer = None
+        changes: list[str] = []
+        fps_target = 4
+        try:
+            from . import gaze as gaze_mod
+
+            gz = gaze_mod.shared()
+            fps_target = int(gaze_mod.FPS_ACTIVE if gz.active() else gaze_mod.FPS_IDLE)
+            if hasattr(gz, "hover"):
+                gz.hover()
+            gs = gz.sample() or {}
+            pointer = gs.get("p")
+            changes = gz.recent_changes(limit=6)
+        except Exception:
+            pointer = None
         state = {
             "screen": [config.LOGICAL_W, config.LOGICAL_H],
             "app": ({"name": active.get("comm") or active.get("class") or "",
@@ -371,10 +420,23 @@ class Brain:
             "popups": popups,
             "elements": fused,
             "seq": payload.get("seq"),
-            "source": "atspi" if rich_tree else "atspi+ocr",
+            "source": "atspi+frame" if rich_tree else "atspi+ocr+frame",
             "stats": {"els": len(fused), **fstats},
         }
+        uistate.enrich_with_frame(
+            state, frame_bgr=frame_bgr, pointer=pointer,
+            recent_changes=changes, fps_target=fps_target,
+        )
+        del frame_bgr, frame
+        store = getattr(self.perception, "elements", None)
+        if hasattr(store, "merge"):
+            store.merge(fused, prune_rect=self._screen_rect(active),
+                        prune_kinds={"a"})
+        if hasattr(store, "set_refs"):
+            store.set_refs(fused)
         state["yaml"] = uistate.to_yaml(state, max_elements=48)
+        if not rich_tree or detect:
+            config.trim_heap()
         return state
 
     def _screen_rect(self, window: dict | None) -> list[int] | None:
@@ -408,17 +470,179 @@ class Brain:
                         "element": event.get("element")})
         return out[-3:]
 
+    def _effective_app(self, intent: dict) -> str:
+        """Respect explicit app first, then any open browser window, else firefox."""
+        if intent.get("app"):
+            return str(intent["app"]).lower()
+        try:
+            wins = self.wins.list()
+        except Exception:
+            wins = []
+        # Active browser window wins so SmartComp never switches Brave to Firefox.
+        for active_only in (True, False):
+            for win in wins:
+                if active_only and not win.get("active"):
+                    continue
+                hay = " ".join(str(win.get(k) or "") for k in ("comm", "class", "instance")).lower()
+                for browser in ("brave", "chromium", "firefox"):
+                    if browser in hay:
+                        return browser
+        return "firefox"
+
+    def _merge_visual_pills(self, fused: list[dict], frame_bgr,
+                            clip_rect: list[int] | None = None,
+                            frame_gray=None) -> None:
+        """Tag fused UI nodes with AVX2 colored pill + Sobel outlined box controls."""
+        if frame_gray is not None:
+            pills = native_mod.scan_action_controls(frame_bgr, frame_gray, max_boxes=24)
+        else:
+            pills = native_mod.scan_action_pills(frame_bgr, max_boxes=16)
+        if not pills:
+            return
+        fh, fw = frame_bgr.shape[:2]
+        if fw <= 0 or fh <= 0:
+            return
+        next_idx = len(fused) + 1
+        unlabelled: list[tuple[dict, list[int]]] = []
+        for pill in pills:
+            bx, by, bw, bh = pill["b"]
+            box = [
+                int(round(bx * 1000 / fw)),
+                int(round(by * 1000 / fh)),
+                max(1, int(round(bw * 1000 / fw))),
+                max(1, int(round(bh * 1000 / fh))),
+            ]
+            if clip_rect is not None and not _inside(box, clip_rect):
+                continue
+            color = pill.get("color") or "button"
+            matched = False
+            for el in fused:
+                eb = el.get("b") or [0, 0, 0, 0]
+                if len(eb) == 4 and _iou(box, eb) >= 0.25:
+                    el["color"] = color
+                    el["has_button_box"] = True
+                    if (el.get("n") or el.get("x") or "").strip():
+                        matched = True
+            if not matched:
+                node = {
+                    "id": f"v{next_idx}",
+                    "k": "v",
+                    "r": "button",
+                    "n": f"{color} button",
+                    "color": color,
+                    "has_button_box": True,
+                    "b": box,
+                }
+                fused.append(node)
+                if 12 <= box[3] <= 70 and box[2] >= 18:
+                    unlabelled.append((node, box))
+                next_idx += 1
+
+        # One composite OCR pass on <=8 unlabelled pills (~60 ms) reads crisp white-on-blue
+        # or dark-on-light buttons ("Follow", "Next", "Publish") even when DOM AT-SPI is empty.
+        if unlabelled:
+            self._label_unlabelled_pills(unlabelled[:8])
+
+    def _label_unlabelled_pills(self, items: list[tuple[dict, list[int]]]) -> None:
+        capturer = getattr(self.perception, "capturer", None)
+        ocr = getattr(self.perception, "ocr", None)
+        if capturer is None or ocr is None or not hasattr(capturer, "grab_rect"):
+            return
+        try:
+            import cv2
+            import numpy as np
+
+            nw, nh = getattr(capturer, "native_size", (0, 0))
+            if nw <= 0 or nh <= 0:
+                return
+            strips: list[tuple[dict, np.ndarray]] = []
+            max_w = 0
+            for node, box in items:
+                px_raw = int(box[0] / 1000 * nw)
+                py_raw = int(box[1] / 1000 * nh)
+                pw_raw = max(8, int(box[2] / 1000 * nw))
+                ph_raw = max(8, int(box[3] / 1000 * nh))
+                # Inset slightly inside pill borders so outer dark theme background
+                # never skews Otsu threshold on colored/rounded buttons.
+                ix = min(6, max(2, pw_raw // 20))
+                iy = min(5, max(2, ph_raw // 8))
+                px = max(0, px_raw + ix)
+                py = max(0, py_raw + iy)
+                pw = max(4, pw_raw - 2 * ix)
+                ph = max(4, ph_raw - 2 * iy)
+                crop = capturer.grab_rect(px, py, pw, ph)
+                if crop is None or getattr(crop, "size", 0) == 0:
+                    continue
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if float(gray.mean()) < 140.0:
+                    # Colored/dark pills carry white text where min(B,G,R) isolates
+                    # bright white glyphs from saturated blue/green/red fills.
+                    src = 255 - crop.min(axis=2)
+                else:
+                    src = gray
+                big = cv2.resize(src, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                _, bw = cv2.threshold(big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                strips.append((node, cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)))
+                max_w = max(max_w, bw.shape[1])
+            if not strips or max_w <= 0:
+                return
+            gap = 18
+            total_h = sum(s[1].shape[0] for s in strips) + gap * max(0, len(strips) - 1) + 24
+            canvas = np.full((total_h, max_w + 24, 3), 255, dtype=np.uint8)
+            ranges: list[tuple[int, int, dict]] = []
+            y_cur = 12
+            for node, img in strips:
+                h, w = img.shape[:2]
+                canvas[y_cur:y_cur + h, 12:12 + w] = img
+                ranges.append((y_cur - 6, y_cur + h + 6, node))
+                y_cur += h + gap
+            lines = ocr.read(canvas, deep=False)
+            for line in lines:
+                ly = line.y + line.h // 2
+                txt = (line.text or "").strip(" .,:;|_©®™")
+                if not txt or len(txt) < 2:
+                    continue
+                for y0, y1, node in ranges:
+                    if y0 <= ly <= y1:
+                        prev = "" if str(node.get("n", "")).endswith("button") else node.get("n", "")
+                        merged = f"{prev} {txt}".strip() if prev else txt
+                        node["n"] = merged[:48]
+                        node["x"] = node["n"]
+                        break
+        except Exception:
+            pass
+
     # -- execution --------------------------------------------------------
     def _run(self, task: Task) -> dict:
         t0 = time.time()
         self.stats["runs"] += 1
-        intent = task.intent
-        flow = flows_mod.flow_for(intent)
+        intent = {**task.intent, "app": self._effective_app(task.intent)}
+        goal_low = (task.goal or "").lower()
+        explicit_steps = any(
+            tok in goal_low for tok in ("find ", "click ", "->", ";", "below ", "above ", "left of ", "right of ")
+        )
+        flow = flows_mod.pipeline_for(task.goal, intent) if explicit_steps else None
+        if flow is None:
+            flow = flows_mod.flow_for(intent)
+        if flow is None:
+            flow = flows_mod.pipeline_for(task.goal, intent)
         strategy = flow["description"] if flow else f"{intent.get('verb')}:{intent.get('site') or intent.get('app') or 'desktop'}"
         history = list(task.guidance)
+        recalled_guidance: list[str] = []
+        if hasattr(self.memory, "recall"):
+            try:
+                rec = self.memory.recall(f"guide:{norm_goal(task.goal)[:80]}")
+                if rec and not rec.get("stale") and rec.get("value"):
+                    recalled_guidance.append(str(rec["value"]))
+            except Exception:
+                pass
+        guidance_notes = list(dict.fromkeys([*recalled_guidance, *task.guidance]))
         stalls = 0
         last_fp = None
-        milestone_index = 0
+        last_action_key = None
+        same_action_streak = 0
+        handled_popups: set[str] = set()
+        milestone_index = task.milestone_index if task.guidance else 0
         milestones = list(flow["milestones"]) if flow else []
         if flow:
             # The flow owns the destination: "post to instagram" names a site,
@@ -426,11 +650,17 @@ class Brain:
             intent = {**intent, "url": intent.get("url") or flow.get("url")}
         done_reason = None
 
-        # A learned skill for this exact goal short-circuits everything: it
-        # was verified on this box, so replay it before inventing a plan.
-        learned = self._learned_for(task.goal) if not task.guidance else None
+        # A learned skill for this exact/parameterized goal short-circuits
+        # planning cleanly: hydrate placeholders from this run's intent.
+        raw_learned = self._learned_for(task.goal, intent) if not task.guidance else None
+        learned = (
+            skillbook_mod.fill_placeholders(raw_learned, intent)
+            if raw_learned else None
+        )
+        cached_state: dict | None = None
 
         for step_no in range(config.BRAIN_MAX_STEPS):
+            _obs_wid = (self._window_for(intent["app"]) or {}).get("id") if intent.get("app") else None
             # A task is active work: hold the eyes at 15 FPS so each step's
             # click is verified against frames taken during the press, not
             # inferred from a single before/after screenshot.
@@ -440,8 +670,33 @@ class Brain:
                 gaze_mod.shared().touch(5.0)
             except Exception:
                 pass
-            state = self.observe()
+            if cached_state is not None:
+                state = cached_state
+            else:
+                state = self.observe(window_id=_obs_wid) if _obs_wid else self.observe()
+            cached_state = None
             task.state = state
+            blocker = state.get("blocker")
+            if blocker == "host_display_locked":
+                return self._escalate(task, "host display locked", state, strategy)
+            if (blocker == "login_required" and not task.guidance
+                    and not any(k in goal_low for k in ("log in", "login", "sign in"))):
+                return self._escalate(task, "login required", state, strategy)
+            # Auto-resolve previously learned popups before any step decision (once per task).
+            if state.get("popups") and hasattr(self.memory, "recall"):
+                sig = " ".join(str(p.get("title") or "") for p in state["popups"])[:120].strip()
+                if sig and sig not in handled_popups:
+                    try:
+                        pop_rec = self.memory.recall(f"popup:{sig}")
+                        if pop_rec and not pop_rec.get("stale") and pop_rec.get("value"):
+                            pop_dec = self._guidance_decision(str(pop_rec["value"]), state)
+                            if pop_dec is not None:
+                                handled_popups.add(sig)
+                                pop_out = self._act(pop_dec, state)
+                                task.steps.append({"tool": pop_out.get("tool"), "args": pop_out.get("args") or {}, "ok": bool(pop_out.get("ok"))})
+                                continue
+                    except Exception:
+                        pass
             fingerprint = _fingerprint(state)
             if last_fp is not None and fingerprint == last_fp:
                 stalls += 1
@@ -449,27 +704,63 @@ class Brain:
                 stalls = 0
             last_fp = fingerprint
 
+            if learned and step_no >= len(learned) and task.steps and all(s.get("ok") for s in task.steps):
+                done_reason = "replayed learned skill"
+                break
+
             if milestones and milestone_index >= len(milestones):
                 done_reason = f"flow '{flow['description']}' finished"
                 break
 
+            task.milestone_index = milestone_index
             decision = None
             if learned and step_no < len(learned):
-                decision = self._decision_from_step(learned[step_no], state)
+                decision = self._decision_from_step(learned[step_no], state, intent)
             if decision is None and milestones and milestone_index < len(milestones):
-                decision = self._milestone_decision(milestones[milestone_index],
-                                                    state, intent)
-            if decision is None and task.guidance:
-                decision = self._guidance_decision(task.guidance[-1], state)
+                ms = milestones[milestone_index]
+                # Guidance supplied via guide() takes priority over retrying the failing spec.
+                if guidance_notes and (ms.get("do") or (None,))[0] in ("click_spec", "click", "upload_smart"):
+                    decision = self._guidance_decision(guidance_notes[-1], state)
+                if decision is None:
+                    decision = self._milestone_decision(ms, state, intent, history=history)
+                if decision is None and (ms.get("do") or (None,))[0] == "click_spec":
+                    spec = ms["do"][1] or {}
+                    retry_key = f"detect_retry:{milestone_index}"
+                    if retry_key not in history:
+                        history.append(retry_key)
+                        cached_state = (self.observe(detect=True, window_id=_obs_wid)
+                                        if _obs_wid else self.observe(detect=True))
+                        state = cached_state
+                        decision = self._milestone_decision(ms, cached_state, intent, history=history)
+                        if hasattr(self.perception, "detector") and hasattr(self.perception.detector, "unload"):
+                            try:
+                                self.perception.detector.unload()
+                                config.trim_heap()
+                            except Exception:
+                                pass
+                    if decision is None:
+                        target_desc = spec.get("raw") or ", ".join(spec.get("terms") or []) or ms.get("name")
+                        return self._escalate(
+                            task,
+                            f"at step '{ms.get('name')}': could not find '{target_desc}'",
+                            cached_state or state,
+                            strategy,
+                        )
+            if decision is None and guidance_notes:
+                decision = self._guidance_decision(guidance_notes[-1], state)
             if decision is None and not milestones:
-                decision = self._simple_decision(task.goal, intent, state)
+                decision = self._simple_decision(task.goal, intent, state, history=history)
             if decision is None:
                 decision = self._llm_decision(task, state, milestones,
-                                              milestone_index, history)
+                                              milestone_index, history,
+                                              guidance_override=guidance_notes)
 
             if decision is None:
-                return self._escalate(task, "no tier could decide the next action",
-                                      state, strategy)
+                step_ctx = (f"at step '{milestones[milestone_index].get('name')}' "
+                            if milestones and milestone_index < len(milestones) else "")
+                return self._escalate(
+                    task, f"{step_ctx}no tier could decide the next action".strip(),
+                    state, strategy)
 
             action = (decision.get("action") or "").lower()
             if action == "done":
@@ -478,6 +769,16 @@ class Brain:
             if action == "stuck":
                 return self._escalate(task, decision.get("reason") or "stuck",
                                       state, strategy)
+
+            action_key = (action, str(decision.get("url") or decision.get("target") or decision.get("app") or ""))
+            if action != "wait" and action_key == last_action_key:
+                same_action_streak += 1
+            else:
+                same_action_streak = 0
+            last_action_key = action_key
+            if same_action_streak >= config.BRAIN_STALL_STEPS:
+                return self._escalate(
+                    task, f"repeated {action} without progress", state, strategy)
 
             outcome = self._act(decision, state)
             # Verified decisions become training traces -- this is where the
@@ -500,28 +801,30 @@ class Brain:
                 "why": outcome.get("why"),
             })
             history.append(f"{decision.get('action')} "
-                           f"{decision.get('target') or decision.get('text') or ''}"
+                           f"{decision.get('url') or decision.get('target') or decision.get('text') or ''}"
                            f" -> {'ok' if outcome.get('ok') else 'failed'}"
                            + (f" ({outcome.get('error')})" if outcome.get("error") else ""))
             if not outcome.get("ok"):
                 stalls += 1
+            time.sleep(0.15)
             # A flow milestone advances only when its "until" condition is
             # actually true on the next observation -- an action that
             # returned ok but painted nothing must not skip a step.
             if milestones and milestone_index < len(milestones):
-                if self._milestone_done(milestones[milestone_index], self.observe()):
+                cached_state = self.observe(window_id=_obs_wid) if _obs_wid else self.observe()
+                if self._milestone_done(milestones[milestone_index], cached_state,
+                                        outcome=outcome, app=intent.get("app") or "firefox"):
                     milestone_index += 1
                     stalls = 0
             if stalls >= config.BRAIN_STALL_STEPS:
                 return self._escalate(
                     task, "the screen did not change for "
-                          f"{config.BRAIN_STALL_STEPS} steps", state, strategy)
-            time.sleep(0.25)
+                          f"{config.BRAIN_STALL_STEPS} steps", cached_state or state, strategy)
         else:
             return self._escalate(task, "step budget exhausted", task.state or {},
                                   strategy)
 
-        state = self.observe()
+        state = self.observe(window_id=_obs_wid) if _obs_wid else self.observe()
         result = {
             "ok": True,
             "task_id": task.id,
@@ -578,8 +881,10 @@ class Brain:
                           goal=task.goal[:100], reason=reason)
 
     # -- decisions --------------------------------------------------------
-    def _decision_from_step(self, step: dict, state: dict) -> dict | None:
+    def _decision_from_step(self, step: dict, state: dict,
+                            intent: dict | None = None) -> dict | None:
         tool, args = step.get("tool"), dict(step.get("args") or {})
+        app = args.get("app") or self._effective_app(intent or {})
         if tool == "click_element":
             label = args.get("label") or args.get("element_id")
             if label and self._find(state, [str(label)]):
@@ -592,39 +897,90 @@ class Brain:
             return {"action": "key", "combo": args.get("combo", "Return"),
                     "learned": True}
         if tool == "goto":
-            return {"action": "goto", "url": args.get("url", ""), "learned": True}
+            return {"action": "goto", "url": args.get("url", ""),
+                    "app": app, "profile": args.get("profile") or "",
+                    "learned": True}
         if tool == "launch_app":
-            return {"action": "open", "app": args.get("name", "firefox"),
+            return {"action": "open", "app": args.get("name", app),
+                    "profile": args.get("profile") or "", "learned": True}
+        if tool == "upload":
+            return {"action": "upload", "path": args.get("path", ""),
+                    "learned": True}
+        if tool == "scroll":
+            return {"action": "scroll", "direction": args.get("direction", "down"),
                     "learned": True}
         return None
 
     def _milestone_decision(self, milestone: dict, state: dict,
-                            intent: dict) -> dict | None:
+                            intent: dict,
+                            history: list[str] | None = None) -> dict | None:
         spec = milestone.get("do") or ()
         if not spec:
             return None
         kind, target = spec[0], (spec[1] if len(spec) > 1 else None)
+        app = self._effective_app(intent)
+        if kind == "open":
+            return {"action": "open", "app": str(target or app),
+                    "profile": intent.get("profile") or ""}
         if kind == "goto":
             url = self._fill(target, intent) if isinstance(target, str) else \
                 (intent.get("url") or "")
             # Posting needs the user's sessions (logins), so the flow asks for
             # the copied real profile; a plain navigation does not.
-            profile = "real" if intent.get("file") else None
-            return {"action": "goto", "url": url, "profile": profile}
+            profile = intent.get("profile") or ("real" if intent.get("file") else "")
+            return {"action": "goto", "url": url, "app": app, "profile": profile}
         if kind == "click":
             element = self._find(state, target or [])
             if element is None:
                 return None
             return {"action": "click", "target": element.get("n") or element.get("x"),
                     "element_id": element["id"]}
+        if kind == "click_spec":
+            element = self._find_spec(state, target or {})
+            if element is None:
+                return None
+            return {"action": "click", "target": element.get("n") or element.get("x"),
+                    "element_id": element["id"]}
+        if kind == "upload_smart":
+            fpath = self._fill(target, intent)
+            if self._file_dialog() is not None:
+                return {"action": "upload", "path": fpath}
+            hist = history or []
+            hint_spec = spec[2] if len(spec) > 2 and isinstance(spec[2], dict) else {}
+            trigger_labels = [
+                "select files", "select file", "choose file", "upload video",
+                "upload file", "upload", "browse", "select from computer",
+                "select from device", "add media", "attach",
+            ]
+            # Try explicit user button description first (unless it only says "upload <file>")
+            trig_el = None
+            raw_terms = [t for t in (hint_spec.get("terms") or []) if "/" not in t and "." not in t]
+            if raw_terms or hint_spec.get("color") or hint_spec.get("spatial"):
+                trig_el = self._find_spec(state, {**hint_spec, "terms": raw_terms or ["upload", "select"]})
+            if trig_el is None:
+                trig_el = self._find(state, trigger_labels)
+            if trig_el is not None and not any(
+                "click " in h and "-> ok" in h for h in hist[-2:]
+            ):
+                return {"action": "click", "target": trig_el.get("n") or trig_el.get("x"),
+                        "element_id": trig_el["id"]}
+            if any("click " in h and "-> ok" in h for h in hist[-2:]):
+                # Trigger already clicked; wait once briefly or fail loudly rather than blind Ctrl+L
+                return {"action": "stuck",
+                        "reason": "clicked upload trigger but file picker dialog did not open"}
+            return {"action": "upload", "path": fpath}
         if kind == "type":
             labels, text = target or [], (spec[2] if len(spec) > 2 else "")
-            element = self._find(state, labels)
+            element = self._find(state, labels) if labels else None
             return {"action": "type", "text": self._fill(text, intent),
                     "into": (element.get("n") if element else None),
                     "element_id": element["id"] if element else None}
         if kind == "upload":
             return {"action": "upload", "path": self._fill(target, intent)}
+        if kind == "scroll":
+            return {"action": "scroll", "direction": str(target or "down")}
+        if kind == "key":
+            return {"action": "key", "combo": str(target or "Return")}
         return None
 
     def _guidance_decision(self, guidance: str, state: dict) -> dict | None:
@@ -653,69 +1009,189 @@ class Brain:
                 return {"action": "type", "text": text[:300], "from_guidance": True}
         return None
 
-    def _simple_decision(self, goal: str, intent: dict,
-                         state: dict) -> dict | None:
-        """First-match rules for goals that are not a multi-step flow.
+    def _has_extra_actions(self, goal: str, intent: dict) -> bool:
+        """True when a goal asks for in-page actions beyond merely opening an app/URL."""
+        low = (goal or "").lower()
+        if intent.get("file") or intent.get("caption"):
+            return True
+        # Strip literal URL substrings so words inside paths (e.g. /apply, /post) don't false-trigger.
+        cleaned = URL_RE.sub(" ", low)
+        return bool(re.search(
+            r"\b(?:click|press|tap|follow|comment|reply|type|enter|write|fill|"
+            r"search|scroll|upload|post|publish|submit|apply|like|find|select|"
+            r"attach|close|check)\b",
+            cleaned,
+        ))
 
-        Each branch has an explicit "already true" test, because a rule that
-        re-fires its own action is how a brain loops: "open firefox" must
-        return done on the second pass, not launch again.
+    def _simple_decision(self, goal: str, intent: dict,
+                         state: dict,
+                         history: list[str] | None = None) -> dict | None:
+        """First-match rules for simple launch/goto goals.
+
+        Never exits early with `done` when the goal still has post-load
+        interactions (follow, click, type, comment, scroll, upload, etc.):
+        after ensuring the app/URL is open, returns None so flows/SmolLM2 run.
         """
         verb = intent.get("verb")
-        app = intent.get("app") or "firefox"
+        app = self._effective_app(intent)
         window = self._window_for(app)
+        hist = history or []
+        extra = self._has_extra_actions(goal, intent)
+        click_m = re.search(r"click\s+(?:on\s+)?[\"']?([\w .:+/-]{2,40})", goal, re.I)
         if intent.get("url"):
             domain = (intent["url"].split("//")[-1].split("/")[0]
                       .replace("www.", "").lower())
-            hay = " ".join([state.get("focused") or ""] + [
-                str(e.get("n") or e.get("x") or "") for e in state["elements"]])
-            if domain and domain.split(".")[0] in hay.lower():
-                return {"action": "done", "summary": f"{domain} is loaded"}
-            if window is None:
-                return {"action": "open", "app": app}
-            return {"action": "goto", "url": intent["url"]}
-        if verb == "open":
-            if window is not None:
-                return {"action": "done", "summary": f"{app} is open"}
-            return {"action": "open", "app": app}
-        if verb in ("read", None):
-            return {"action": "done", "summary": "report current screen"}
-        if verb == "click":
-            match = re.search(r"click\s+(?:on\s+)?[\"']?([\w .:+-]{2,40})", goal, re.I)
-            if match:
-                element = self._find(state, [match.group(1).strip(" .")])
+            host = domain.split(".")[0]
+            title_l = " ".join([
+                state.get("focused") or "",
+                (state.get("app") or {}).get("title") or "",
+                (window or {}).get("title") or "",
+            ]).lower()
+            addr_l = " ".join(
+                str(e.get("v") or (e.get("n") if e.get("r") in ("page tab", "document web", "entry") else "") or "")
+                for e in state.get("elements") or []
+            ).lower()
+            hay_l = f"{title_l} {addr_l}"
+            loaded = bool(
+                domain and (
+                    domain in hay_l
+                    or (len(host) >= 2 and re.search(rf"\b{re.escape(host)}\b", hay_l))
+                )
+            )
+            prof = {"profile": intent["profile"]} if intent.get("profile") else {}
+            already_goto = any(
+                h.startswith("goto ") and domain in h and "-> ok" in h for h in hist
+            )
+            if not loaded:
+                if window is None and self._app_starting(app):
+                    return {"action": "wait", "seconds": 1.0}
+                if not already_goto:
+                    return {"action": "goto", "url": intent["url"], "app": app, **prof}
+            if click_m and not any(h.startswith("click ") and "-> ok" in h for h in hist):
+                element = self._find(state, [click_m.group(1).strip(" .")])
                 if element:
                     return {"action": "click",
                             "target": element.get("n") or element.get("x"),
                             "element_id": element["id"]}
+            if extra and not self.llm.available():
+                pass
+            if extra:
+                return None
+            return {"action": "done", "summary": f"{domain} is loaded"}
+        if verb == "open":
+            if window is not None:
+                if click_m and not any(h.startswith("click ") and "-> ok" in h for h in hist):
+                    element = self._find(state, [click_m.group(1).strip(" .")])
+                    if element:
+                        return {"action": "click",
+                                "target": element.get("n") or element.get("x"),
+                                "element_id": element["id"]}
+                if extra:
+                    return None
+                return {"action": "done", "summary": f"{app} is open"}
+            if self._app_starting(app):
+                return {"action": "wait", "seconds": 1.0}
+            prof = {"profile": intent["profile"]} if intent.get("profile") else {}
+            return {"action": "open", "app": app, **prof}
+        if verb in ("read", None) and not extra:
+            return {"action": "done", "summary": "report current screen"}
+        if verb == "click" and click_m and not extra:
+            element = self._find(state, [click_m.group(1).strip(" .")])
+            if element:
+                return {"action": "click",
+                        "target": element.get("n") or element.get("x"),
+                        "element_id": element["id"]}
+        if verb == "click" and click_m and not hist:
+            element = self._find(state, [click_m.group(1).strip(" .")])
+            if element:
+                return {"action": "click",
+                        "target": element.get("n") or element.get("x"),
+                        "element_id": element["id"]}
         return None
 
     def _llm_decision(self, task: Task, state: dict, milestones: list,
-                      index: int, history: list[str]) -> dict | None:
+                      index: int, history: list[str],
+                      guidance_override: list[str] | None = None) -> dict | None:
         if not self.llm.available():
             return None
+        # Never hold both ONNX detector and SmolLM2-135M weights resident at once.
+        if hasattr(self.perception, "detector") and hasattr(self.perception.detector, "unload"):
+            try:
+                self.perception.detector.unload()
+            except Exception:
+                pass
         milestone = milestones[index] if index < len(milestones) else None
         spec = (milestone or {}).get("do") or ()
-        # The label list IS the accessibility tree, filtered to what a click
-        # can address. The model's target enum is built from it, so the
-        # "hallucinated button" failure mode stops existing.
-        labels = []
+        # Prioritize page interactive controls (buttons/inputs/in-page actions)
+        # before browser chrome or static footer links so SmolLM2-135M always
+        # sees real actionable targets within its 24-label context budget.
+        goal_low = (task.goal or "").lower()
+        wants_chrome = any(k in goal_low for k in ("menu", "file", "edit", "view", "history", "bookmarks", "tools", "help", "firefox view"))
+        _FOOTER_NOISE = frozenset({
+            "meta", "about", "blog", "jobs", "api", "privacy", "terms",
+            "locations", "popular", "instagram lite", "meta ai", "muse",
+            "threads", "contact uploading & non-users", "meta verified",
+            "switch display language",
+        })
+        _CHROME_NOISE = frozenset({
+            "search with google or enter address",
+            "address and search bar",
+            "firefox view",
+            "from",
+        })
+        ranked_els: list[tuple[int, dict]] = []
         for el in state.get("elements") or []:
+            role = (el.get("r") or "").lower()
+            by = (el.get("b") or [0, 0, 0, 0])[1]
+            if not wants_chrome and role in ("menu", "menu bar", "menu item", "separator", "tool bar") and by < 110:
+                continue
             text = str(el.get("n") or el.get("x") or "").strip()
-            if text and len(text) <= 40 and text not in labels:
+            if not text or len(text) > 40:
+                continue
+            t_low = text.lower()
+            if not wants_chrome and t_low in _CHROME_NOISE:
+                continue
+            is_footer = (t_low in _FOOTER_NOISE) or (by >= 940 and role == "link")
+            pri = (
+                3 if is_footer
+                else 0 if (uistate.is_button(el) or "editable" in (el.get("st") or ()) or role in ("entry", "combo box"))
+                else 1 if (uistate.is_clickable(el) and by >= 120)
+                else 2
+            )
+            ranked_els.append((pri, el))
+        step = f"{spec[0]} {spec[1]}" if spec else "decide the next action"
+        g_tokens = set(re.findall(r"[a-z0-9]+", f"{task.goal} {step} {' '.join(guidance_override or [])}".lower()))
+        def _rel_rank(item):
+            pri, el = item
+            lbl = str(el.get("n") or el.get("x") or "").strip().lower()
+            ltoks = set(re.findall(r"[a-z0-9]+", lbl))
+            overlap = len(g_tokens & ltoks)
+            neg = 1 if lbl in ("cancel", "close", "dismiss", "back") and lbl not in g_tokens else 0
+            return (-overlap, neg, pri)
+        ranked_els.sort(key=_rel_rank)
+        labels = []
+        for _, el in ranked_els:
+            text = str(el.get("n") or el.get("x") or "").strip()
+            if text not in labels:
                 labels.append(text)
+        labels = labels[:16]
         if not labels:
             return None
-        step = f"{spec[0]} {spec[1]}" if spec else "decide the next action"
         self.stats["llm_calls"] += 1
-        reply = self.llm.choose(task.goal, step, labels, history=history,
-                                guidance=task.guidance)
+        reply = self.llm.choose(
+            task.goal, step, labels, history=history,
+            guidance=(guidance_override if guidance_override is not None else task.guidance),
+        )
         if not reply:
             return None
         action = str(reply.get("action") or "").lower()
-        if action not in ("click", "type", "key", "open", "goto", "wait",
-                          "done", "stuck"):
+        if action not in ("click", "type", "key", "open", "goto", "scroll",
+                          "upload", "wait", "done", "stuck"):
             return None
+        # Do not accept an empty 0-step "done" on a task requesting actions.
+        if action == "done" and not task.steps and self._has_extra_actions(task.goal, task.intent):
+            return {"action": "stuck",
+                    "reason": "local model returned done before executing any action"}
         # A hallucinated label is the main failure mode of a small model.
         # Every click target must exist in the state we just sent it.
         if action == "click":
@@ -726,6 +1202,13 @@ class Brain:
                                   f"{reply.get('target')!r}"}
             reply["element_id"] = element["id"]
             reply["target"] = element.get("n") or element.get("x")
+        elif action == "type":
+            tgt = str(reply.get("target") or "").strip()
+            if tgt:
+                element = self._find(state, [tgt])
+                if element is not None:
+                    reply["element_id"] = element["id"]
+                    reply["into"] = element.get("n") or element.get("x")
         reply["from_llm"] = True
         reply["_labels"] = labels
         return reply
@@ -750,6 +1233,10 @@ class Brain:
                 if decision.get("profile"):
                     args["profile"] = decision["profile"]
                 out = self._tool("launch_app", args)
+                if not out.get("error"):
+                    deadline = time.time() + 8.0
+                    while time.time() < deadline and self._window_for(app) is None:
+                        time.sleep(0.3)
                 return {"ok": not out.get("error"), "tool": "launch_app",
                         "args": {"name": app}, "error": out.get("error")}
             if action == "goto":
@@ -760,6 +1247,13 @@ class Brain:
                 time.sleep(min(5.0, float(decision.get("seconds") or 1)))
                 return {"ok": True, "tool": "wait",
                         "args": {"seconds": decision.get("seconds") or 1}}
+            if action == "scroll":
+                direction = str(decision.get("direction") or "down").lower()
+                clicks = 4 if direction == "up" else -4
+                out = self._tool("scroll", {"clicks": clicks, "report": False})
+                return {"ok": not (isinstance(out, dict) and out.get("error")),
+                        "tool": "scroll", "args": {"direction": direction},
+                        "error": out.get("error") if isinstance(out, dict) else None}
             if action == "upload":
                 return self._upload(str(decision.get("path") or ""))
         except Exception as exc:
@@ -810,56 +1304,180 @@ class Brain:
             return {"ok": False, "tool": "goto", "args": {"url": ""},
                     "error": "no url"}
         win = self._window_for(app)
+        domain = url.split("//")[-1].split("/")[0].replace("www.", "").lower()
+        host = domain.split(".")[0]
+        nav_t0 = time.time()
+        launched_with_url = False
         if win is None:
-            opened = self._tool("launch_app", {"name": app, "profile": profile})
+            launch_args: dict = {"name": app, "args": [url], "report": False}
+            if profile:
+                launch_args["profile"] = profile
+            opened = self._tool("launch_app", launch_args)
             if opened.get("error"):
                 return {"ok": False, "tool": "goto", "error": opened.get("error")}
+            launched_with_url = bool(isinstance(opened, dict) and opened.get("ok"))
             deadline = time.time() + 12
             while time.time() < deadline and win is None:
                 win = self._window_for(app)
-                time.sleep(0.3)
+                time.sleep(0.25)
+        if launched_with_url and win is not None:
+            # Verify the cold launch URL argument actually took effect before waiting for full paint.
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                cur = self._window_for(app) or win
+                t_low = (cur.get("title") or "").lower()
+                if t_low and (domain in t_low or (len(host) >= 2 and host in t_low)):
+                    self._wait_page_ready(app, domain, host, nav_t0=nav_t0, timeout_s=20.0)
+                    return {"ok": True, "tool": "goto",
+                            "args": {"url": url, "app": app, "profile": profile}}
+                time.sleep(0.25)
         if win is not None:
             self._tool("focus_window", {"window_id": win["id"]})
-        self._tool("key", {"combo": "ctrl+l", "report": False})
+            if atspi_mod.available():
+                try:
+                    chrome = atspi_mod.tree(window=win, max_nodes=30, max_depth=6, budget_s=0.3)
+                    addr = next(
+                        (e for e in chrome if e.get("r") == "entry"
+                         and any(k in (e.get("n") or "").lower() for k in ("address", "search"))),
+                        None,
+                    )
+                    if addr is not None:
+                        self._tool("click_element", {"label": addr["n"], "report": False})
+                except Exception:
+                    pass
+        prev_title = ((win or {}).get("title") or "").lower()
+        nav = self._tool("key", {"combo": "ctrl+l", "report": False})
+        if isinstance(nav, dict) and nav.get("ok") is False:
+            return {"ok": False, "tool": "goto", "args": {"url": url},
+                    "error": nav.get("error") or "key failed"}
         time.sleep(0.15)
-        self._tool("type_text", {"text": url, "report": False})
+        if "clipboard_set" in self.registry:
+            self._tool("clipboard_set", {"text": url})
+            self._tool("key", {"combo": "ctrl+v", "report": False})
+            time.sleep(0.1)
+        else:
+            typed = self._tool("type_text", {"text": url, "report": False})
+            if isinstance(typed, dict) and typed.get("ok") is False:
+                return {"ok": False, "tool": "goto", "args": {"url": url},
+                        "error": typed.get("error") or "type_text failed"}
+        nav_t0 = time.time()
         self._tool("key", {"combo": "Return", "report": False})
-        # Let the navigation commit so the next observation is the new page,
-        # not the old one with a URL bar mid-edit.
-        deadline = time.time() + 12
+        self._wait_page_ready(app, domain, host, prev_title=prev_title,
+                              nav_t0=nav_t0, timeout_s=20.0)
+        return {"ok": True, "tool": "goto",
+                "args": {"url": url, "app": app, "profile": profile}}
+
+    def _wait_page_ready(self, app: str, domain: str, host: str,
+                         prev_title: str = "", nav_t0: float | None = None,
+                         timeout_s: float = 11.0) -> None:
+        """Wait until title matches AND browser stops loading / screen paint settles.
+
+        Title alone flips while X/FB/IG still show blank/loading spinners; checking
+        both AT-SPI loading chrome ('Stop' button / 'Transferring data') and 15 FPS
+        gaze quietness ensures a site visibly finishes loading before moving on.
+        """
+        t0 = nav_t0 or time.time()
+        deadline = t0 + max(1.0, timeout_s)
+        try:
+            from . import gaze as gaze_mod
+            gz = gaze_mod.shared()
+            gaze_up = gz.running()
+            gz.touch(max(4.0, timeout_s))
+        except Exception:
+            gz = None
+            gaze_up = False
+        a11y_up = atspi_mod.available()
+
+        saw_title = False
         while time.time() < deadline:
+            now = time.time()
+            elapsed = now - t0
             current = self._window_for(app)
-            if current and url.split("//")[-1].split("/")[0][:12] in \
-                    (current.get("title") or "").lower():
-                break
-            time.sleep(0.4)
-        return {"ok": True, "tool": "goto", "args": {"url": url}}
+            cur_title = ((current or {}).get("title") or "").lower()
+            loading_title = any(k in cur_title for k in ("connecting", "loading", "waiting", "untitled"))
+            if cur_title and not loading_title and (
+                domain in cur_title
+                or (len(host) >= 2 and host in cur_title)
+                or (prev_title and cur_title != prev_title)
+            ):
+                saw_title = True
+
+            # Mock/headless unit tests (neither live gaze nor AT-SPI) return immediately on title match.
+            if saw_title and not gaze_up and not a11y_up:
+                return
+
+            is_loading = False
+            dom_ready = False
+            if a11y_up and current is not None:
+                try:
+                    nodes = atspi_mod.tree(window=current, max_nodes=45, max_depth=7, budget_s=0.18)
+                    doc_seen = False
+                    doc_children = 0
+                    for n in nodes:
+                        role = (n.get("r") or "").lower()
+                        name_l = (n.get("n") or "").lower()
+                        if role in ("push button", "button") and name_l in ("stop", "stop loading", "stop loading this page"):
+                            is_loading = True
+                            break
+                        if role in ("label", "status bar", "text") and any(
+                            k in name_l for k in ("transferring data", "waiting for", "looking up", "connecting to")
+                        ):
+                            is_loading = True
+                            break
+                        if role in ("document web", "document frame"):
+                            doc_seen = True
+                            continue
+                        if doc_seen and name_l and name_l not in ("from", "meta"):
+                            doc_children += 1
+                    if doc_children >= 6:
+                        dom_ready = True
+                except Exception:
+                    pass
+
+            if saw_title and not is_loading:
+                if gaze_up and gz is not None:
+                    quiet_for = now - getattr(gz, "_last_change", 0.0)
+                    # Return swiftly once DOM children appear and paint settles; if DOM is still
+                    # silent (Meta/X React splash), wait up to 15s before assuming settled.
+                    if dom_ready and quiet_for >= 0.7 and elapsed >= 1.8:
+                        return
+                    if (not a11y_up or elapsed >= 15.0) and quiet_for >= 1.1 and elapsed >= 7.5:
+                        return
+                elif dom_ready or elapsed >= 12.0:
+                    return
+            time.sleep(0.3)
 
     def _upload(self, path: str) -> dict:
-        """Fill the open file chooser with a path, without clicking through it.
-
-        Every file chooser on this desktop (GTK, portal, Qt) accepts ctrl+L
-        for a location bar, so the whole dialog becomes: focus -> ctrl+L ->
-        path -> Return. The path goes through the clipboard because typing a
-        path with dashes and slashes through XTEST is error-prone and slow.
-        """
+        """Fill the open file chooser via GTK/Portal location bar (`ctrl+l` or `/`)."""
         if not path:
             return {"ok": False, "tool": "upload", "error": "no file path"}
         dialog = self._file_dialog()
         if dialog is not None:
             self._tool("focus_window", {"window_id": dialog["id"]})
+            time.sleep(0.15)
+        # Try ctrl+l + clipboard paste first; fall back to GTK `/` path entry + type_text.
+        self._tool("clipboard_set", {"text": path})
         self._tool("key", {"combo": "ctrl+l", "report": False})
         time.sleep(0.2)
-        self._tool("clipboard_set", {"text": path})
         self._tool("key", {"combo": "ctrl+v", "report": False})
         time.sleep(0.25)
         self._tool("key", {"combo": "Return", "report": False})
-        time.sleep(0.5)
+        time.sleep(0.45)
         if self._file_dialog() is not None:
-            # A chooser that ignored ctrl+L puts the path in a name field;
-            # a second Return accepts it.
+            self._tool("key", {"combo": "slash", "report": False})
+            time.sleep(0.2)
+            # Strip leading '/' since slash key already typed it inside GTK Location
+            tail = path[1:] if path.startswith("/") else path
+            self._tool("type_text", {"text": tail, "report": False})
+            time.sleep(0.2)
             self._tool("key", {"combo": "Return", "report": False})
-            time.sleep(0.4)
+            time.sleep(0.45)
+        if self._file_dialog() is not None:
+            clicked = self._tool("click_element", {"label": "Open", "report": False})
+            time.sleep(0.35)
+            if self._file_dialog() is not None and not (isinstance(clicked, dict) and clicked.get("ok")):
+                self._tool("key", {"combo": "Return", "report": False})
+                time.sleep(0.35)
         still = self._file_dialog()
         return {"ok": still is None, "tool": "upload", "args": {"path": path},
                 "error": None if still is None else "file dialog did not close"}
@@ -887,6 +1505,23 @@ class Brain:
                 return win
         return None
 
+    def _app_starting(self, app: str) -> bool:
+        """True when an app's process is already running in this session before its window maps."""
+        if "launch_app" not in self.registry or not app:
+            return False
+        try:
+            from . import apps as apps_mod
+
+            census = apps_mod.census(self.wins.list())
+            want = app.lower()
+            for entry in census:
+                if want in (entry.get("name") or "").lower() or want in (entry.get("binary") or "").lower():
+                    if entry.get("running", 0) > 0 and entry.get("windows", 0) == 0:
+                        return True
+        except Exception:
+            pass
+        return False
+
     # -- flow conditions --------------------------------------------------
     def _fill(self, value, intent: dict):
         if not isinstance(value, str):
@@ -896,7 +1531,8 @@ class Brain:
                 .replace("{caption}", intent.get("caption") or "")
                 .replace("{site}", intent.get("site") or ""))
 
-    def _milestone_done(self, milestone: dict, state: dict) -> bool:
+    def _milestone_done(self, milestone: dict, state: dict,
+                        outcome: dict | None = None, app: str = "firefox") -> bool:
         until = milestone.get("until")
         if not until:
             return True
@@ -909,8 +1545,21 @@ class Brain:
             return self._file_dialog() is not None
         if kind == "dialog_gone":
             return self._file_dialog() is None
-        if kind == "no_caption":
-            return True  # typing is idempotent enough; never block a post on it
+        if kind == "dialog_gone_or_uploaded":
+            return bool(outcome and outcome.get("tool") == "upload" and outcome.get("ok")
+                        and self._file_dialog() is None)
+        if kind == "window":
+            return self._window_for(str(arg or app)) is not None
+        if kind == "url_loaded":
+            if outcome and outcome.get("tool") == "goto" and outcome.get("ok"):
+                return True
+            domain = str(arg or "").split("//")[-1].split("/")[0].replace("www.", "").lower()
+            title_l = ((state.get("app") or {}).get("title") or state.get("focused") or "").lower()
+            return bool(domain and domain in title_l)
+        if kind == "step_ok":
+            return bool(outcome and outcome.get("ok"))
+        if kind in ("no_caption", "always"):
+            return True
         return True
 
     def _find(self, state: dict, labels) -> dict | None:
@@ -930,11 +1579,108 @@ class Brain:
                      if _norm(e.get("n") or e.get("x") or e.get("v")) == want]
             if exact:
                 return _prefer(exact)
-            loose = [e for e in elements
-                     if want in _norm(e.get("n") or e.get("x") or e.get("v"))]
-            if loose:
-                return _prefer(loose)
+            wb_pat = re.compile(rf"\b{re.escape(want)}\b")
+            word_hits = [e for e in elements
+                         if wb_pat.search(_norm(e.get("n") or e.get("x") or e.get("v")))]
+            if word_hits:
+                return _prefer(word_hits)
+            # Short single words like "follow" must not match unrelated words ("followers")
+            if len(want) >= 5 and " " in want:
+                loose = [e for e in elements
+                         if want in _norm(e.get("n") or e.get("x") or e.get("v"))]
+                if loose:
+                    return _prefer(loose)
         return None
+
+    def _find_spec(self, state: dict, spec: dict) -> dict | None:
+        """Match a target by label/terms, color pill, UI role/shape, and spatial relation."""
+        if not isinstance(spec, dict):
+            return self._find(state, [str(spec or "")])
+        terms = [t for t in (spec.get("terms") or []) if t]
+        color = (spec.get("color") or "").lower()
+        shape = (spec.get("shape") or "").lower()
+        spatial = (spec.get("spatial") or "").lower()
+        anchor_text = (spec.get("anchor") or "").strip()
+        elements = state.get("elements") or []
+        if not elements:
+            return None
+
+        anchor_el = self._find(state, [anchor_text]) if anchor_text else None
+        acx, acy = (_box_center(anchor_el["b"]) if anchor_el and anchor_el.get("b") else (None, None))
+
+        scored: list[tuple[float, int, dict]] = []
+        for el in elements:
+            text = _norm(el.get("n") or el.get("x") or el.get("v"))
+            role = (el.get("r") or "").lower()
+            el_color = (el.get("color") or "").lower()
+            bx, by, bw, bh = el.get("b") or [0, 0, 0, 0]
+            cx, cy = bx + bw // 2, by + bh // 2
+            score = 0.0
+            matched_term = False
+            for t in terms:
+                tn = _norm(t)
+                if not tn:
+                    continue
+                if text == tn:
+                    score += 10.0
+                    matched_term = True
+                    break
+                elif re.search(rf"\b{re.escape(tn)}\b", text):
+                    score += 7.0
+                    matched_term = True
+                    break
+                elif " " in tn and tn in text:
+                    score += 5.0
+                    matched_term = True
+                    break
+                else:
+                    words = [w for w in tn.split() if len(w) >= 2]
+                    if len(words) > 1 and all(re.search(rf"\b{re.escape(w)}\b", text) for w in words):
+                        score += 5.0
+                        matched_term = True
+                        break
+            if color:
+                if el_color == color or color in text:
+                    score += 3.5
+                elif not terms:
+                    continue
+            if shape == "button":
+                if uistate.is_button(el):
+                    score += 3.0
+                elif not uistate.is_clickable(el):
+                    continue
+            if spatial and anchor_el is not None and acx is not None and acy is not None:
+                if spatial in ("below", "under") and cy > acy:
+                    score += 4.0 - min(3.0, abs(cy - acy) / 400.0)
+                elif spatial == "above" and cy < acy:
+                    score += 4.0 - min(3.0, abs(acy - cy) / 400.0)
+                elif spatial == "left" and cx < acx:
+                    score += 4.0 - min(3.0, abs(acx - cx) / 400.0)
+                elif spatial == "right" and cx > acx:
+                    score += 4.0 - min(3.0, abs(cx - acx) / 400.0)
+                else:
+                    continue
+            elif spatial == "top":
+                score += 2.0 * (1.0 - min(1.0, cy / 1000.0))
+            elif spatial == "bottom":
+                score += 2.0 * min(1.0, cy / 1000.0)
+
+            # Must match either a text term, an explicit color cue, or anchor geometry
+            if not matched_term and not (color and (el_color == color or color in text) and not terms):
+                if not (anchor_el is not None and spatial and (shape != "button" or "button" in role or el.get("k") == "v")):
+                    continue
+            if score > 0:
+                ctrl_rank = (0 if uistate.is_button(el)
+                             else 1 if uistate.is_clickable(el)
+                             else 2)
+                accessible = 0 if el.get("k") == "a" else (1 if el.get("k") == "v" else 2)
+                area = max(1, bw * bh)
+                scored.append((-score, ctrl_rank * 100_000_000 + accessible * 10_000_000 + area, el))
+
+        if not scored:
+            return self._find(state, terms) if terms else None
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return scored[0][2]
 
     # -- tool plumbing ----------------------------------------------------
     def _tool(self, name: str, args: dict) -> dict:
@@ -955,9 +1701,12 @@ class Brain:
         return out if isinstance(out, dict) else {"ok": bool(out)}
 
     # -- learning ---------------------------------------------------------
-    def _learned_for(self, goal: str) -> list[dict] | None:
-        """The best learned plan for this goal, ranked by learned weights."""
+    def _learned_for(self, goal: str, intent: dict | None = None) -> list[dict] | None:
+        """The best learned plan for this goal, guarding URL/file arity on patterns."""
         want = norm_goal(goal)
+        want_pat = _norm_pattern(goal, intent)
+        want_urls = want_pat.split().count("urltoken")
+        want_files = want_pat.split().count("filetoken")
         if not want:
             return None
         candidates = []
@@ -965,28 +1714,59 @@ class Brain:
             desc = str(row.get("description") or "")
             if not desc.startswith("brain:"):
                 continue
-            stored = desc[6:].split("|")[0].strip()
+            parts = desc[6:].split("|")
+            stored = parts[0].strip()
+            stored_pat = parts[1].strip() if len(parts) > 1 else ""
             overlap = _jaccard(stored, want)
-            if stored == want or overlap >= 0.75:
-                candidates.append({**row, "score": overlap, "desc": stored})
+            pat_overlap = 0.0
+            if stored_pat and want_pat:
+                st_urls = stored_pat.split().count("urltoken")
+                st_files = stored_pat.split().count("filetoken")
+                # Never collapse N-URL goals onto a 1-URL skill (set jaccard ignores repeats).
+                if st_urls == want_urls and st_files == want_files and want_urls <= 1:
+                    pat_overlap = _multiset_jaccard(stored_pat, want_pat)
+            best_score = max(overlap, pat_overlap)
+            if stored == want or (stored_pat and stored_pat == want_pat and want_urls <= 1) or best_score >= 0.85:
+                candidates.append({**row, "score": best_score, "desc": stored})
         if not candidates:
             return None
         best = self.weights.rank(goal, candidates, key="desc")[0]
         skill = self.memory.skill(best["name"])
         if not skill:
             return None
+        # Reject stale/poisoned learned skills whose click labels conflict with the goal target
+        # (e.g. an old misclick on browser address bar / Firefox View).
+        explicit_clicks = [
+            m.group(1).strip(" \"'.").lower()
+            for m in re.finditer(r"\b(?:click|follow|press|tap)\s+(?:on\s+)?(?:the\s+)?([a-z0-9_+.-]{3,32})", goal or "", re.I)
+        ]
+        for step in skill.get("steps") or []:
+            if step.get("tool") == "click_element":
+                lbl = str((step.get("args") or {}).get("label") or "").lower()
+                if any(bad in lbl for bad in ("search with google", "enter address", "firefox view")):
+                    return None
+                if explicit_clicks and lbl and not any(t in lbl for t in explicit_clicks):
+                    return None
         self.memory.record_skill_use(best["name"], True)
         return skill["steps"]
 
     def _learn_success(self, task: Task, strategy: str) -> None:
-        steps = [{"tool": s["tool"], "args": s["args"]}
-                 for s in task.steps if s.get("tool")]
+        raw_steps = [{"tool": s["tool"], "args": s["args"]}
+                     for s in task.steps if s.get("tool")]
         self.weights.observe(task.goal, strategy, True)
-        if not steps:
+        if not raw_steps:
             return
-        name = f"brain/{slug(task.goal)}"
+        url_count = len(URL_RE.findall(task.goal or ""))
+        steps = (
+            skillbook_mod.parameterize_steps(raw_steps, task.intent)
+            if url_count <= 1 else raw_steps
+        )
+        pat = _norm_pattern(task.goal, task.intent)
+        name = f"brain/{slug(task.goal if url_count > 1 else (pat or task.goal))}"
         try:
-            self.memory.learn_skill(name, steps, f"brain:{norm_goal(task.goal)}")
+            self.memory.learn_skill(
+                name, steps, f"brain:{norm_goal(task.goal)} | {pat}"
+            )
         except Exception as exc:
             log.info("could not save skill: %s", exc)
 
@@ -999,7 +1779,11 @@ class Brain:
         goal, where it feeds the next run's prompt.
         """
         popups = state.get("popups") or []
-        if popups and stuck:
+        is_popup_stuck = bool(stuck and any(
+            w in stuck.lower() for w in ("popup", "dialog", "modal", "alert", "save", "confirm", "permission")
+        ))
+        has_dialog_popup = any(p.get("kind") != "new-window" for p in popups)
+        if popups and (is_popup_stuck or has_dialog_popup):
             signature = " ".join(str(p.get("title") or "") for p in popups)[:120]
             if signature.strip():
                 self.memory.remember(f"popup:{signature}", instruction)
@@ -1013,9 +1797,15 @@ def _norm(text) -> str:
 
 def _prefer(candidates: list[dict]) -> dict:
     def key(el: dict):
-        accessible = 0 if el.get("k") == "a" else 1
+        # Buttons beat links/inputs, which beat passive static text/headings, so SmartComp
+        # never clicks non-clickable text that shares a button's label.
+        btn_rank = (0 if uistate.is_button(el)
+                    else 1 if uistate.is_clickable(el)
+                    else 2)
+        in_page = 0 if (el.get("b") or [0, 0, 0, 0])[1] >= 120 else 1
+        accessible = 0 if el.get("k") == "a" else (1 if el.get("k") == "v" else 2)
         area = el["b"][2] * el["b"][3]
-        return (accessible, area)
+        return (btn_rank, in_page, accessible, area)
 
     return sorted(candidates, key=key)[0]
 
@@ -1023,6 +1813,35 @@ def _prefer(candidates: list[dict]) -> dict:
 def _inside(box: list[int], rect: list[int]) -> bool:
     cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
     return rect[0] <= cx <= rect[0] + rect[2] and rect[1] <= cy <= rect[1] + rect[3]
+
+
+def _box_center(box: list[int]) -> tuple[int, int]:
+    return box[0] + box[2] // 2, box[1] + box[3] // 2
+
+
+def _iou(a: list[int], b: list[int]) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    return inter / max(1, aw * ah + bw * bh - inter)
+
+
+def _norm_pattern(goal: str, intent: dict | None = None) -> str:
+    """Normalize a goal replacing concrete URLs/file paths/captions with tokens."""
+    txt = goal or ""
+    if intent:
+        for key, token in (("url", "urltoken"), ("file", "filetoken"), ("caption", "captiontoken")):
+            val = str(intent.get(key) or "").strip()
+            if len(val) >= 4:
+                txt = txt.replace(val, token)
+    txt = FILE_RE.sub("filetoken", txt)
+    txt = URL_RE.sub("urltoken", txt)
+    return norm_goal(txt)
 
 
 def _fingerprint(state: dict) -> tuple:
@@ -1036,6 +1855,18 @@ def _jaccard(a: str, b: str) -> float:
     if not wa or not wb:
         return 0.0
     return len(wa & wb) / len(wa | wb)
+
+
+def _multiset_jaccard(a: str, b: str) -> float:
+    from collections import Counter
+
+    ca = Counter(w for w in a.split() if w not in STOP_WORDS)
+    cb = Counter(w for w in b.split() if w not in STOP_WORDS)
+    if not ca or not cb:
+        return 0.0
+    inter = sum((ca & cb).values())
+    union = sum((ca | cb).values())
+    return inter / max(1, union)
 
 
 _BRAIN: Brain | None = None

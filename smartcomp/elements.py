@@ -126,6 +126,8 @@ class ElementRegistry(MutableMapping):
     def __init__(self) -> None:
         self._items: dict[str, dict] = {}
         self._index: dict[tuple[str, str, str], set[str]] = {}
+        # Short human-friendly multimodal refs ("e1", "e2", ...) -> element id.
+        self._refs: dict[str, str] = {}
         # id -> (element, removed_at). An id the agent still holds resolves
         # here even after the element was deleted or re-hashed.
         self._recent: OrderedDict[str, tuple[dict, float]] = OrderedDict()
@@ -154,19 +156,26 @@ class ElementRegistry(MutableMapping):
 
     # -- registration -----------------------------------------------------
 
-    def _nearest(self, key, cx: int, cy: int, radius: int) -> dict | None:
-        best, best_d = None, radius * radius * 2 + 1
+    def _nearest(self, key, cx: int, cy: int, radius: int,
+                 box: list[int] | None = None) -> dict | None:
+        eff_radius = radius if key[2] else min(radius, 20)
+        best, best_d = None, eff_radius * eff_radius * 2 + 1
         for eid in self._index.get(key, ()):
             cur = self._items.get(eid)
             if cur is None:
                 continue
-            bx, by = center(cur.get("b") or [0, 0, 0, 0])
+            cur_box = cur.get("b") or [0, 0, 0, 0]
+            if not key[2] and box is not None and overlap(box, cur_box) < 0.45:
+                continue
+            bx, by = center(cur_box)
             d = (bx - cx) ** 2 + (by - cy) ** 2
-            if abs(bx - cx) <= radius and abs(by - cy) <= radius and d < best_d:
+            if abs(bx - cx) <= eff_radius and abs(by - cy) <= eff_radius and d < best_d:
                 best, best_d = cur, d
         return best
 
-    def _nearest_recent(self, key, cx: int, cy: int, radius: int) -> dict | None:
+    def _nearest_recent(self, key, cx: int, cy: int, radius: int,
+                        box: list[int] | None = None) -> dict | None:
+        eff_radius = radius if key[2] else min(radius, 20)
         now = time.time()
         for eid in list(self._recent):
             el, ts = self._recent[eid]
@@ -175,8 +184,11 @@ class ElementRegistry(MutableMapping):
                 continue
             if self._key(el) != key:
                 continue
-            bx, by = center(el.get("b") or [0, 0, 0, 0])
-            if abs(bx - cx) <= radius and abs(by - cy) <= radius:
+            el_box = el.get("b") or [0, 0, 0, 0]
+            if not key[2] and box is not None and overlap(box, el_box) < 0.45:
+                continue
+            bx, by = center(el_box)
+            if abs(bx - cx) <= eff_radius and abs(by - cy) <= eff_radius:
                 return el
         return None
 
@@ -191,9 +203,10 @@ class ElementRegistry(MutableMapping):
 
     def _register(self, el: dict) -> dict:
         key = self._key(el)
-        cx, cy = center(el.get("b") or [0, 0, 0, 0])
+        box = el.get("b") or [0, 0, 0, 0]
+        cx, cy = center(box)
 
-        known = self._nearest(key, cx, cy, MATCH_RADIUS)
+        known = self._nearest(key, cx, cy, MATCH_RADIUS, box=box)
         if known is not None:
             eid = known["id"]
             el["id"] = eid
@@ -202,9 +215,9 @@ class ElementRegistry(MutableMapping):
 
         # A control that was just deleted (its region repainted) is the same
         # control re-added: resurrect its id instead of minting a new one.
-        gone = self._nearest_recent(key, cx, cy, MATCH_RADIUS)
+        gone = self._nearest_recent(key, cx, cy, MATCH_RADIUS, box=box)
         if gone is not None:
-            eid = gone.get("id") or element_id(kind_of(el), el.get("b") or [0, 0, 0, 0],
+            eid = gone.get("id") or element_id(kind_of(el), box,
                                               label_of(el), role_of(el))
             self._recent.pop(eid, None)
             el["id"] = eid
@@ -212,10 +225,9 @@ class ElementRegistry(MutableMapping):
             self._index_add(key, eid)
             return el
 
-        eid = element_id(kind_of(el), el.get("b") or [0, 0, 0, 0],
-                         label_of(el), role_of(el))
+        eid = element_id(kind_of(el), box, label_of(el), role_of(el))
         base, n = eid, 2
-        while eid in self._items and self._key(self._items[eid]) != key:
+        while eid in self._items:
             eid = f"{base}-{n}"
             n += 1
         el["id"] = eid
@@ -228,21 +240,28 @@ class ElementRegistry(MutableMapping):
     def peek(self, el: dict) -> dict | None:
         """The stored form of this observation, live or recently deleted."""
         key = self._key(el)
-        cx, cy = center(el.get("b") or [0, 0, 0, 0])
+        box = el.get("b") or [0, 0, 0, 0]
+        cx, cy = center(box)
         with self._lock:
-            return self._nearest(key, cx, cy, MATCH_RADIUS) or \
-                self._nearest_recent(key, cx, cy, MATCH_RADIUS)
+            return self._nearest(key, cx, cy, MATCH_RADIUS, box=box) or \
+                self._nearest_recent(key, cx, cy, MATCH_RADIUS, box=box)
 
     def resolve(self, eid: str) -> dict | None:
-        """Live element for `eid`, recovering a stale id by identity.
-
-        A stale id is one the agent read before a repaint, a window move or a
-        daemon restart. If exactly one live element has the same identity it
-        is returned (returning `None` here is what made agents loop on the
-        same id forever); with several, the one nearest the old position wins.
-        """
+        """Live element for `eid` or short ref (e.g. 'e3'), recovering stale ids."""
         with self._lock:
+            mapped = self._refs.get(eid)
+            if mapped and mapped in self._items:
+                return self._items[mapped]
             return self._resolve(eid)
+
+    def set_refs(self, elements: list[dict]) -> None:
+        """Update short ref aliases (e.g. 'e1' -> element id) from a fused state."""
+        with self._lock:
+            self._refs = {
+                str(el["ref"]): str(el["id"])
+                for el in elements
+                if isinstance(el, dict) and el.get("ref") and el.get("id")
+            }
 
     def _resolve(self, eid: str) -> dict | None:
         el = self._items.get(eid)
@@ -378,4 +397,8 @@ class ElementRegistry(MutableMapping):
         return eid in self._items
 
     def get(self, eid: str, default=None):
-        return self._items.get(eid, default)
+        el = self._items.get(eid)
+        if el is not None:
+            return el
+        mapped = self._refs.get(eid)
+        return self._items.get(mapped, default) if mapped else default

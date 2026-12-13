@@ -14,11 +14,16 @@ Two details that break naive implementations:
 
 from __future__ import annotations
 
+import os
 import subprocess
+import threading
 import time
+from pathlib import Path
 
 from Xlib import X, XK, display as xdisplay
 from Xlib.ext import xtest
+
+from . import native as native_mod
 
 
 class InputError(RuntimeError):
@@ -51,10 +56,19 @@ MAX_SCROLL_TICKS = 20
 
 class Input:
     def __init__(self, display: str | None = None, screen_size: tuple[int, int] = (1920, 1080)):
+        self._c_in = native_mod.X11Input(display)
         self._d = xdisplay.Display(display)
         geometry = self._d.screen().root.get_geometry()
         self.screen_size = (geometry.width, geometry.height) if screen_size is None else screen_size
         self._held: list[int] = []
+        self._lock = threading.RLock()
+
+    def _xlock(self) -> threading.RLock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
 
     # -- geometry ---------------------------------------------------------
     def to_pixels(self, x_pm: int, y_pm: int) -> tuple[int, int]:
@@ -63,13 +77,23 @@ class Input:
         return int(x_pm / 1000 * w), int(y_pm / 1000 * h)
 
     def position(self) -> tuple[int, int]:
-        q = self._d.screen().root.query_pointer()
-        return q.root_x, q.root_y
+        c_in = getattr(self, "_c_in", None)
+        if c_in is not None and c_in.available:
+            pos = c_in.pointer()
+            if pos is not None:
+                return pos
+        with self._xlock():
+            q = self._d.screen().root.query_pointer()
+            return q.root_x, q.root_y
 
     # -- pointer ----------------------------------------------------------
     def move(self, x: int, y: int) -> None:
-        xtest.fake_input(self._d, X.MotionNotify, x=int(x), y=int(y))
-        self._d.sync()
+        c_in = getattr(self, "_c_in", None)
+        if c_in is not None and c_in.available and c_in.move(x, y):
+            return
+        with self._xlock():
+            xtest.fake_input(self._d, X.MotionNotify, x=int(x), y=int(y))
+            self._d.sync()
 
     def button(self, name_or_number: int | str, press: bool) -> None:
         button = (
@@ -77,22 +101,55 @@ class Input:
             if isinstance(name_or_number, str)
             else int(name_or_number)
         )
-        xtest.fake_input(self._d, X.ButtonPress if press else X.ButtonRelease, button)
-        self._d.sync()
+        with self._xlock():
+            xtest.fake_input(self._d, X.ButtonPress if press else X.ButtonRelease, button)
+            self._d.sync()
 
     def click(self, x: int | None = None, y: int | None = None, button: int | str = "left",
               count: int = 1, delay: float = 0.05) -> None:
-        if x is not None and y is not None:
-            self.move(x, y)
-            time.sleep(0.02)
         number = BUTTONS.get(button.lower(), 1) if isinstance(button, str) else int(button)
-        for _ in range(count):
-            xtest.fake_input(self._d, X.ButtonPress, number)
-            self._d.sync()
-            time.sleep(0.012)
-            xtest.fake_input(self._d, X.ButtonRelease, number)
-            self._d.sync()
-            time.sleep(delay)
+        c_in = getattr(self, "_c_in", None)
+        if c_in is not None and c_in.available:
+            tx = -1 if x is None else int(x)
+            ty = -1 if y is None else int(y)
+            interval_us = max(0, int(delay * 1_000_000))
+            if c_in.click_burst(tx, ty, number, int(count), interval_us):
+                return
+        with self._xlock():
+            if x is not None and y is not None:
+                self.move(x, y)
+                time.sleep(0.02)
+            for _ in range(count):
+                xtest.fake_input(self._d, X.ButtonPress, number)
+                self._d.sync()
+                time.sleep(0.012)
+                xtest.fake_input(self._d, X.ButtonRelease, number)
+                self._d.sync()
+                time.sleep(delay)
+
+    def scroll(self, amount: int, axis: str = "vertical", x: int | None = None,
+               y: int | None = None) -> None:
+        """Positive scrolls down/right, negative up/left."""
+        ticks = max(-MAX_SCROLL_TICKS, min(MAX_SCROLL_TICKS, int(amount)))
+        horiz = axis.lower().startswith("h")
+        c_in = getattr(self, "_c_in", None)
+        if c_in is not None and c_in.available:
+            tx = -1 if x is None else int(x)
+            ty = -1 if y is None else int(y)
+            if c_in.scroll(ticks, horiz=horiz, x=tx, y=ty):
+                return
+        with self._xlock():
+            if x is not None and y is not None:
+                self.move(x, y)
+            if horiz:
+                button = 7 if ticks > 0 else 6
+            else:
+                button = 5 if ticks > 0 else 4
+            for _ in range(abs(ticks)):
+                xtest.fake_input(self._d, X.ButtonPress, button)
+                xtest.fake_input(self._d, X.ButtonRelease, button)
+                self._d.sync()
+                time.sleep(0.01)
 
     def drag(self, points: list[tuple[int, int]], button: int | str = "left",
              duration: float = 0.0, step_delay: float = 0.004) -> None:
@@ -105,39 +162,19 @@ class Input:
             raise InputError("drag needs at least two points")
         number = BUTTONS.get(button.lower(), 1) if isinstance(button, str) else int(button)
         per_point = duration / max(1, len(points) - 1) if duration else step_delay
-        self.move(*points[0])
-        time.sleep(0.02)
-        xtest.fake_input(self._d, X.ButtonPress, number)
-        self._d.sync()
-        for x, y in points[1:]:
-            xtest.fake_input(self._d, X.MotionNotify, x=int(x), y=int(y))
+        with self._xlock():
+            self.move(*points[0])
+            time.sleep(0.02)
+            xtest.fake_input(self._d, X.ButtonPress, number)
             self._d.sync()
-            if per_point:
-                time.sleep(per_point)
-        time.sleep(0.01)
-        xtest.fake_input(self._d, X.ButtonRelease, number)
-        self._d.sync()
-
-    def scroll(self, amount: int, axis: str = "vertical", x: int | None = None,
-               y: int | None = None) -> None:
-        """Positive scrolls down/right, negative up/left.
-
-        amount is wheel ticks and is capped at MAX_SCROLL_TICKS per call;
-        the scroll tool reports when the cap bit so the model can call again
-        instead of assuming the whole request went through.
-        """
-        if x is not None and y is not None:
-            self.move(x, y)
-        ticks = max(-MAX_SCROLL_TICKS, min(MAX_SCROLL_TICKS, int(amount)))
-        if axis.lower().startswith("h"):
-            button = 7 if ticks > 0 else 6
-        else:
-            button = 5 if ticks > 0 else 4
-        for _ in range(abs(ticks)):
-            xtest.fake_input(self._d, X.ButtonPress, button)
-            xtest.fake_input(self._d, X.ButtonRelease, button)
-            self._d.sync()
+            for x, y in points[1:]:
+                xtest.fake_input(self._d, X.MotionNotify, x=int(x), y=int(y))
+                self._d.sync()
+                if per_point:
+                    time.sleep(per_point)
             time.sleep(0.01)
+            xtest.fake_input(self._d, X.ButtonRelease, number)
+            self._d.sync()
 
     # -- keyboard ---------------------------------------------------------
     # LLMs write key names the way people say them ("backspace", "esc",
@@ -194,23 +231,24 @@ class Input:
             return
         modifiers = [_MODIFIERS[p.lower()] for p in parts[:-1] if p.lower() in _MODIFIERS]
         target = parts[-1]
-        held = []
-        for mod in modifiers:
-            code, _ = self._keycode(mod)
+        with self._xlock():
+            held = []
+            for mod in modifiers:
+                code, _ = self._keycode(mod)
+                xtest.fake_input(self._d, X.KeyPress, code)
+                held.append(code)
+            code, shift = self._keycode(target)
+            if shift:
+                shift_code, _ = self._keycode("Shift_L")
+                xtest.fake_input(self._d, X.KeyPress, shift_code)
+                held.append(shift_code)
+            self._d.sync()
             xtest.fake_input(self._d, X.KeyPress, code)
-            held.append(code)
-        code, shift = self._keycode(target)
-        if shift:
-            shift_code, _ = self._keycode("Shift_L")
-            xtest.fake_input(self._d, X.KeyPress, shift_code)
-            held.append(shift_code)
-        self._d.sync()
-        xtest.fake_input(self._d, X.KeyPress, code)
-        xtest.fake_input(self._d, X.KeyRelease, code)
-        self._d.sync()
-        for code in reversed(held):
             xtest.fake_input(self._d, X.KeyRelease, code)
-        self._d.sync()
+            self._d.sync()
+            for code in reversed(held):
+                xtest.fake_input(self._d, X.KeyRelease, code)
+            self._d.sync()
 
     def key_batch(self, combo: str) -> None:
         """Hold a modifier for a series of keys: 'ctrl+a ctrl+c'.
@@ -221,19 +259,21 @@ class Input:
             self.key(part)
 
     def key_down(self, combo: str) -> None:
-        for name in [p.strip() for p in combo.split("+") if p.strip()]:
-            code, _ = self._keycode(_MODIFIERS.get(name.lower(), name))
-            xtest.fake_input(self._d, X.KeyPress, code)
-            self._held.append(code)
-        self._d.sync()
+        with self._xlock():
+            for name in [p.strip() for p in combo.split("+") if p.strip()]:
+                code, _ = self._keycode(_MODIFIERS.get(name.lower(), name))
+                xtest.fake_input(self._d, X.KeyPress, code)
+                self._held.append(code)
+            self._d.sync()
 
     def key_up(self, combo: str) -> None:
-        for name in reversed([p.strip() for p in combo.split("+") if p.strip()]):
-            code, _ = self._keycode(_MODIFIERS.get(name.lower(), name))
-            xtest.fake_input(self._d, X.KeyRelease, code)
-            if code in self._held:
-                self._held.remove(code)
-        self._d.sync()
+        with self._xlock():
+            for name in reversed([p.strip() for p in combo.split("+") if p.strip()]):
+                code, _ = self._keycode(_MODIFIERS.get(name.lower(), name))
+                xtest.fake_input(self._d, X.KeyRelease, code)
+                if code in self._held:
+                    self._held.remove(code)
+            self._d.sync()
 
     def type_text(self, text: str, delay: float = 0.012) -> None:
         for ch in text:
@@ -312,21 +352,70 @@ def launch(binary: str, args: list[str] | None = None, display: str | None = Non
     return _launch_detached(cmd, display)
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when pid exists and is not a <defunct> zombie."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].strip().split()[0]
+        return state != "Z"
+    except OSError:
+        return True
+
+
+def _reap_proxy_zombies() -> None:
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+        except ChildProcessError:
+            break
+
+
+def _a11y_env() -> dict[str, str]:
+    """Environment variables enabling AT-SPI2 for GTK/Qt/Firefox/Chromium."""
+    env = {
+        "GNOME_ACCESSIBILITY": "1",
+        "QT_ACCESSIBILITY": "1",
+        "ACCESSIBILITY_ENABLED": "1",
+        "GTK_MODULES": "gail:atk-bridge",
+        "NO_AT_BRIDGE": "0",
+    }
+    addr = os.environ.get("AT_SPI_BUS_ADDRESS", "").strip()
+    if not addr:
+        rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        bus = rt / "at-spi" / "bus"
+        if bus.exists():
+            addr = f"unix:path={bus}"
+    if addr:
+        env["AT_SPI_BUS_ADDRESS"] = addr
+    return env
+
+
 def _isolated_dbus_addr(host_bus: str) -> str | None:
-    """Proxy D-Bus for isolated sessions: keep secrets/cookies, block host :0 portal."""
+    """Proxy D-Bus for isolated sessions: keep secrets + AT-SPI2, block host :0 portal."""
     import os
     import shutil
     from pathlib import Path
 
     if not host_bus or not shutil.which("xdg-dbus-proxy"):
         return None
+    _reap_proxy_zombies()
     sdir = Path(os.environ.get("SMARTCOMP_STATE_DIR") or "/tmp")
     sock = sdir / "dbus-proxy.sock"
     pidf = sdir / "dbus-proxy.pid"
     if sock.exists() and pidf.exists():
         try:
-            os.kill(int(pidf.read_text().strip()), 0)
-            return f"unix:path={sock}"
+            pid = int(pidf.read_text().strip())
+            if _pid_alive(pid):
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="ignore")
+                if "org.a11y.Bus" in cmd:
+                    return f"unix:path={sock}"
+                os.kill(pid, 15)
         except (OSError, ValueError):
             pass
     sock.unlink(missing_ok=True)
@@ -334,6 +423,7 @@ def _isolated_dbus_addr(host_bus: str) -> str | None:
         [
             "xdg-dbus-proxy", host_bus, str(sock), "--filter",
             "--talk=org.freedesktop.secrets", "--talk=org.gnome.keyring",
+            "--talk=org.a11y.Bus", "--talk=org.a11y.atspi.Registry",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -342,6 +432,8 @@ def _isolated_dbus_addr(host_bus: str) -> str | None:
     )
     pidf.write_text(str(proc.pid))
     for _ in range(20):
+        if proc.poll() is not None:
+            return None
         if sock.exists():
             return f"unix:path={sock}"
         time.sleep(0.05)
@@ -364,6 +456,7 @@ def _launch_env(display: str | None) -> dict[str, str]:
     for key in ("XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
         if os.environ.get(key):
             env[key] = os.environ[key]
+    env.update(_a11y_env())
     if os.environ.get("SMARTCOMP_SESSION_NAME"):
         # Force GTK3 in-process dialogs inside the session X display rather than host :0 portal.
         env["GTK_USE_PORTAL"] = "0"
@@ -428,14 +521,8 @@ def _launch_detached(cmd: list[str], display: str | None) -> int:
     """The fallback: a child in its own session, no user manager involved."""
     import os
 
-    env = None
-    if display or os.environ.get("SMARTCOMP_SESSION_NAME"):
-        env = dict(os.environ)
-        if display:
-            env["DISPLAY"] = display
-        if os.environ.get("SMARTCOMP_SESSION_NAME"):
-            env["GTK_USE_PORTAL"] = "0"
-            env["XDG_CURRENT_DESKTOP"] = "GTK"
+    env = dict(os.environ)
+    env.update(_launch_env(display))
     try:
         proc = subprocess.Popen(
             cmd,

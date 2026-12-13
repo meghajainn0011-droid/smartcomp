@@ -46,11 +46,12 @@ log = logging.getLogger("smartcomp.llm")
 # label list. Longer prompts measured 3x slower for no accuracy gain.
 EXAMPLES = (
     'Buttons: Save, Cancel | Goal: keep the file | -> {"action":"click","target":"Save"}\n'
-    'Buttons: Allow, Block | Goal: continue | -> {"action":"click","target":"Allow"}\n'
-    'Buttons: Next, Back | Goal: go forward | -> {"action":"click","target":"Next"}'
+    'Buttons: Search input, Home | Goal: search kolkata | -> {"action":"type","target":"Search input","text":"kolkata"}\n'
+    'Buttons: Follow, Message | Goal: follow account | -> {"action":"click","target":"Follow"}\n'
+    'Buttons: Following, Message | Tried: click Follow -> ok | Goal: follow account | -> {"action":"done","summary":"Followed"}'
 )
 
-ACTIONS = ["click", "type", "key", "open", "goto", "wait", "done", "stuck"]
+ACTIONS = ["click", "type", "key", "open", "goto", "scroll", "upload", "wait", "done", "stuck"]
 
 
 def build_prompt(goal: str, milestone: str, labels: list[str],
@@ -58,16 +59,17 @@ def build_prompt(goal: str, milestone: str, labels: list[str],
                  guidance: list[str] | None = None) -> str:
     """The exact prompt used at inference -- training reuses it verbatim.
 
-    Keeping one builder for both paths is what makes a fine-tuned adapter
-    apply: train on a different phrasing than you serve and the improvement
-    evaporates.
+    Ranked/bounded to fit safely inside SMARTCOMP_BRAIN_CTX without overflowing.
     """
-    lines = [f"Goal: {goal}", f"Step: {milestone}",
-             f"Buttons: {', '.join(labels)}"]
+    short_goal = (goal or "").strip()[:360]
+    short_step = (milestone or "").strip()[:120]
+    kept_labels = [str(l).strip()[:40] for l in labels if str(l).strip()][:18]
+    lines = [f"Goal: {short_goal}", f"Step: {short_step}",
+             f"Buttons: {', '.join(kept_labels)}"]
     if guidance:
-        lines.append("Agent guidance: " + " | ".join(guidance[-2:]))
+        lines.append("Agent guidance: " + " | ".join(str(g)[:120] for g in guidance[-2:]))
     if history:
-        lines.append("Tried: " + "; ".join(history[-3:]))
+        lines.append("Tried: " + "; ".join(str(h)[:60] for h in history[-3:]))
     return EXAMPLES + "\n" + "\n".join(lines) + "\nAnswer with one JSON object."
 
 
@@ -139,9 +141,7 @@ class LocalLLM:
             self._lora = config.BRAIN_LORA or None
             # llama.cpp frees on GC; the reaper thread must not hold the last
             # reference or the RSS drop never happens.
-            import gc
-
-            gc.collect()
+            config.trim_heap()
 
     def _start_reaper(self) -> None:
         if self._reaper is not None and self._reaper.is_alive():
@@ -187,6 +187,8 @@ class LocalLLM:
                 "app": {"enum": ["firefox", "chromium", "brave", "terminal", ""]},
                 "url": {"type": "string"},
                 "text": {"type": "string"},
+                "direction": {"enum": ["down", "up", ""]},
+                "combo": {"type": "string"},
                 "reason": {"type": "string"},
                 "summary": {"type": "string"},
             },

@@ -42,7 +42,7 @@ DETECTOR_THREADS = int(os.environ.get("SMARTCOMP_DET_THREADS", "2"))
 # A loaded session costs ~90 MB plus a transient allocation on its first run.
 # Drop it after this long without a detection: text-only work (waits, typing,
 # OCR) then never pays for the icon model, and an idle daemon stays small.
-DETECTOR_IDLE_S = float(os.environ.get("SMARTCOMP_DETECTOR_IDLE", "180"))
+DETECTOR_IDLE_S = float(os.environ.get("SMARTCOMP_DETECTOR_IDLE", "12"))
 
 
 def detector_enabled() -> bool:
@@ -120,7 +120,7 @@ AUTO_SESSION_NAME = "agent"
 # How long a screen tool may wait for the agent display to become ready on its
 # first locked call. The session daemon loads the detector after the port
 # opens, which is the slow part (measured 8-20 s on this 2-core box).
-AUTO_SESSION_WAIT = float(os.environ.get("SMARTCOMP_AUTO_SESSION_WAIT", "45"))
+AUTO_SESSION_WAIT = float(os.environ.get("SMARTCOMP_AUTO_SESSION_WAIT", "75"))
 
 
 def auto_session_enabled() -> bool:
@@ -176,18 +176,30 @@ BRAIN_MODEL_PATH = Path(os.environ.get(
 # can be pointed at here when more RAM is acceptable; 135M is the default
 # because it is the only tier that stays under the 200 MB budget with the
 # process overhead included.
-BRAIN_CTX = env_int("SMARTCOMP_BRAIN_CTX", 512)
-BRAIN_BATCH = env_int("SMARTCOMP_BRAIN_BATCH", 8)
+BRAIN_CTX = env_int("SMARTCOMP_BRAIN_CTX", 2048)
+BRAIN_BATCH = env_int("SMARTCOMP_BRAIN_BATCH", 512)
 BRAIN_THREADS = env_int("SMARTCOMP_BRAIN_THREADS", 2)
-BRAIN_MAX_TOKENS = env_int("SMARTCOMP_BRAIN_MAX_TOKENS", 48)
-# Drop the weights when nothing has asked for them for this long: an idle
-# daemon then costs 0 MB instead of 157 MB. 0 keeps them resident.
-BRAIN_IDLE_S = env_float("SMARTCOMP_BRAIN_IDLE", 120.0)
+BRAIN_MAX_TOKENS = env_int("SMARTCOMP_BRAIN_MAX_TOKENS", 64)
+# Keep loaded across multi-step flows (60s idle drop returns RSS to ~0 MB).
+BRAIN_IDLE_S = env_float("SMARTCOMP_BRAIN_IDLE", 60.0)
+
+
+def trim_heap() -> None:
+    """Ask glibc to return freed arena memory to the OS after model/buffer unloads."""
+    import gc
+
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 # A LoRA adapter trained by training.py is loaded next to the base weights;
 # this is how "edited weights" reach the running daemon.
 BRAIN_LORA = os.environ.get("SMARTCOMP_BRAIN_LORA", "")
 # Steps a brain task may take before it stops and reports instead of looping.
-BRAIN_MAX_STEPS = env_int("SMARTCOMP_BRAIN_MAX_STEPS", 14)
+BRAIN_MAX_STEPS = env_int("SMARTCOMP_BRAIN_MAX_STEPS", 25)
 # Consecutive steps with no observable progress before the brain escalates.
 BRAIN_STALL_STEPS = env_int("SMARTCOMP_BRAIN_STALL", 3)
 

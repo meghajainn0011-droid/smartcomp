@@ -24,8 +24,11 @@ window that is not focused, but the caller decides.
 from __future__ import annotations
 
 import functools
+import os
+import socket
 import threading
 import time
+from pathlib import Path
 
 from . import config
 from . import elements as elements_mod
@@ -69,12 +72,38 @@ _backend = None
 _backend_error = None
 
 
+def _probe_atspi_bus() -> bool:
+    """Verify an AT-SPI2 bus socket is reachable before Atspi.init() can g_error() abort."""
+    addr = os.environ.get("AT_SPI_BUS_ADDRESS", "").strip()
+    if not addr:
+        rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        sock = rt / "at-spi" / "bus"
+        if sock.exists():
+            addr = f"unix:path={sock}"
+            os.environ["AT_SPI_BUS_ADDRESS"] = addr
+    if addr.startswith("unix:path="):
+        sock_path = addr.split("unix:path=", 1)[1].split(",", 1)[0]
+        if not Path(sock_path).exists():
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                s.connect(sock_path)
+            return True
+        except OSError:
+            return False
+    return bool(addr or os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+
+
+@_locked
 def _load():
     """Import Atspi once; None when gi/typelib or the a11y bus is missing."""
     global _backend, _backend_error
     if _backend is not None or _backend_error is not None:
         return _backend
     try:
+        if not _probe_atspi_bus():
+            raise RuntimeError("AT-SPI2 accessibility bus socket unreachable")
         import gi
 
         gi.require_version("Atspi", "2.0")
@@ -209,6 +238,7 @@ def apps() -> list[dict]:
     return out
 
 
+@_locked
 def app_for_pid(pid: int):
     Atspi = _load()
     if Atspi is None:

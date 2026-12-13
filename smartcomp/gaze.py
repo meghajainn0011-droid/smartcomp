@@ -39,15 +39,14 @@ from . import config
 
 log = logging.getLogger("smartcomp.gaze")
 
-FPS_ACTIVE = 15.0
-# Idle still needs to notice a new popup quickly; 2 FPS costs ~4% of a core
-# with the cheap capture path and keeps the last-change timestamp honest.
-FPS_IDLE = 2.0
+FPS_ACTIVE = 30.0
+# Video-rate idle polling via C XShm+AVX2 (~0.4% CPU).
+FPS_IDLE = 4.0
 # ~60 s of attention at the active rate, ~60 bytes each: no image history.
 MAX_SAMPLES = 900
 # A click's effect can paint after the X round trip; verification polls the
 # sample ring up to this long before reporting "no visible change".
-VERIFY_TIMEOUT_S = 1.4
+VERIFY_TIMEOUT_S = 0.65
 # Colour distance (0-255 per channel, summed) that counts as a state change.
 COLOR_DELTA = 24
 
@@ -107,6 +106,9 @@ class Gaze:
         self._emitted_settle = 0.0
         self._hover: dict | None = None
         self._hover_ts = 0.0
+        self._hover_base_color: str | None = None
+        self._hover_shifted = False
+        self._changes: deque[str] = deque(maxlen=12)
         self._stamps: deque[float] = deque(maxlen=200)
         self.stats = {
             "frames": 0, "ticks": 0, "errors": 0, "fps": 0.0,
@@ -165,7 +167,17 @@ class Gaze:
     # -- sampling ---------------------------------------------------------
 
     def _loop(self) -> None:
+        from . import lock as lock_mod
+
         while not self._stop.is_set():
+            if (not self.active()
+                    and getattr(type(self._capturer), "__name__", "") == "Capturer"
+                    and lock_mod.blocked_reason() is not None):
+                self.stats["paused"] = True
+                if self._stop.wait(0.5):
+                    return
+                continue
+            self.stats["paused"] = False
             target = 1.0 / (FPS_ACTIVE if self.active() else FPS_IDLE)
             t0 = time.perf_counter()
             try:
@@ -340,9 +352,24 @@ class Gaze:
             el = best[1]
             from .elements import label_of
 
-            self._hover = {"id": el.get("id"), "text": label_of(el)[:48],
-                           "k": el.get("k") or "a"}
+            ref = el.get("ref") or el.get("id")
+            new_hover = {"id": el.get("id"), "ref": el.get("ref"),
+                         "text": label_of(el)[:48], "k": el.get("k") or "a"}
+            prev_id = self._hover.get("id") if self._hover else None
+            if el.get("id") != prev_id:
+                self._hover_base_color = last.get("c")
+                self._hover_shifted = False
+                self._changes.append(f"cursor entered {ref}")
+            elif (not self._hover_shifted and self._hover_base_color and last.get("c")
+                  and _rgb_distance(self._hover_base_color, last.get("c")) >= COLOR_DELTA):
+                self._hover_shifted = True
+                self._changes.append(f"visual/color hover response confirmed on {ref}")
+            self._hover = new_hover
         return self._hover
+
+    def recent_changes(self, limit: int = 6) -> list[str]:
+        """Recent cursor-entry and hover visual-shift events (no images held)."""
+        return list(self._changes)[-max(1, limit):]
 
     # -- click verification ----------------------------------------------
 

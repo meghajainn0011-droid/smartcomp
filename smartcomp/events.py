@@ -253,7 +253,12 @@ class Bus:
 
     def _sample_alerts(self, active: dict | None) -> None:
         """AT-SPI alert/dialog nodes in the focused app, when cheap enough."""
-        if not active or not atspi_mod.available():
+        if (not active or self._suppressed() or self.internal()
+                or not atspi_mod.available()):
+            return
+        from . import lock as lock_mod
+
+        if lock_mod.blocked_reason() is not None:
             return
         try:
             pid = int(active.get("pid") or 0)
@@ -294,15 +299,41 @@ class Bus:
         """
         if self._suppressed():
             return
-        # A PRIVATE Capturer, never perception's: mss handles are not
-        # thread-safe and a delta baseline is per-reader, so sharing one
-        # would both corrupt perception's deltas and deadlock the grabber.
+        from . import gaze as gaze_mod
+        from . import lock as lock_mod
+
+        if lock_mod.blocked_reason() is not None:
+            return
+        # When continuous 15 FPS gaze is running and no custom test capturer
+        # was injected on the bus, reuse gaze's latest sample instead of
+        # maintaining a duplicate Capturer and duplicate X11 1080p grabs.
         if self._capturer is None:
+            g = gaze_mod.shared()
+            if g.running():
+                sample = g.sample()
+                if sample is None:
+                    return
+                ts = sample.get("t", 0.0)
+                if ts == getattr(self, "_last_gaze_t", 0.0):
+                    return
+                self._last_gaze_t = ts
+                tiles = int(sample.get("tiles") or 0)
+                full = bool(sample.get("full"))
+                if not getattr(self, "_saw_frame", False):
+                    self._saw_frame = True
+                    return
+                if not (full or tiles):
+                    return
+                self.emit("screen_change", full=full, tiles=tiles,
+                          pct=round(tiles / 144 * 100),
+                          seq=getattr(self._perception, "seq", None))
+                return
             from .capture import Capturer
 
             self._capturer = Capturer()
-        frame = self._capturer.capture()
+        frame = self._capturer.capture(native=False)
         diff = self._capturer.diff(frame)
+        del frame
         # The first diff after a (re)start is the baseline capture: every tile
         # "changed" because there was nothing to compare against. Reporting
         # it would greet every agent with a fake 100% screen change.

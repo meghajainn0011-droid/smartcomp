@@ -22,5 +22,8 @@ smartcomp = "smartcomp.daemon:main"
 ocr = ["rapidocr>=3.10"]
 
 [tool.setuptools]
-packages = ["smartcomp"]
-include-package-data = false
+packages = ["smartcomp", "smartcomp.native"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+"smartcomp.native" = ["*.so", "*.asm", "*.c", "build.sh"]

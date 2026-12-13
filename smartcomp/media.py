@@ -19,12 +19,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
+from . import config
+
 log = logging.getLogger("smartcomp.media")
 
-_WHISPER = None          # loaded lazily, one model for the daemon's life
+_WHISPER = None          # loaded lazily, auto-unloaded after idle window
+_WHISPER_MODEL = ""
+_WHISPER_USED = 0.0
+_WHISPER_LOCK = threading.RLock()
+_WHISPER_REAPER: threading.Thread | None = None
+WHISPER_IDLE_S = 20.0
 _HAS_FASTER = None
 _HAS_YTDLP = shutil.which("yt-dlp") is not None
 _HAS_FFMPEG = shutil.which("ffmpeg") is not None
@@ -41,15 +49,58 @@ def has_faster_whisper() -> bool:
     return _HAS_FASTER
 
 
+def unload_whisper() -> None:
+    """Release cached Whisper weights (~300-460 MB RSS) after idle timeout."""
+    global _WHISPER, _WHISPER_MODEL
+    with _WHISPER_LOCK:
+        if _WHISPER is None:
+            return
+        _WHISPER = None
+        _WHISPER_MODEL = ""
+        import gc
+        gc.collect()
+        config.trim_heap()
+        log.info("unloaded idle faster-whisper model")
+
+
+def _start_whisper_reaper() -> None:
+    global _WHISPER_REAPER
+    if _WHISPER_REAPER is not None and _WHISPER_REAPER.is_alive():
+        return
+    if WHISPER_IDLE_S <= 0:
+        return
+
+    def reap() -> None:
+        while True:
+            time.sleep(min(10.0, WHISPER_IDLE_S))
+            with _WHISPER_LOCK:
+                if _WHISPER is None:
+                    return
+                if time.time() - _WHISPER_USED >= WHISPER_IDLE_S:
+                    unload_whisper()
+                    return
+
+    _WHISPER_REAPER = threading.Thread(target=reap, daemon=True,
+                                       name="smartcomp-whisper-reaper")
+    _WHISPER_REAPER.start()
+
+
 def _whisper(model: str):
-    global _WHISPER
-    if _WHISPER is None:
-        from faster_whisper import WhisperModel
-        # int8 keeps weights tiny (tiny ~40 MB, base ~75 MB) and RAM ~300-460 MB.
-        # cpu_threads capped at 2 for this 2-core box.
-        _WHISPER = WhisperModel(model, device="cpu", compute_type="int8",
-                                cpu_threads=2, num_workers=1)
-    return _WHISPER
+    global _WHISPER, _WHISPER_MODEL, _WHISPER_USED
+    with _WHISPER_LOCK:
+        if _WHISPER is not None and _WHISPER_MODEL != model:
+            _WHISPER = None
+            config.trim_heap()
+        if _WHISPER is None:
+            from faster_whisper import WhisperModel
+            # int8 keeps weights tiny (tiny ~40 MB, base ~75 MB) and RAM ~300-460 MB.
+            # cpu_threads capped at 2 for this 2-core box.
+            _WHISPER = WhisperModel(model, device="cpu", compute_type="int8",
+                                    cpu_threads=2, num_workers=1)
+            _WHISPER_MODEL = model
+            _start_whisper_reaper()
+        _WHISPER_USED = time.time()
+        return _WHISPER
 
 
 def _run(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
@@ -103,7 +154,6 @@ def _audio(source: str, work: Path, duration: int) -> Path | None:
 def _transcribe(audio: Path, model: str) -> list[dict]:
     if not has_faster_whisper() or not audio.exists():
         return []
-    engine = _whisper(model)
     out = []
     # faster-whisper 1.2.1's decode_audio() calls av.open(..., metadata_errors=)
     # which newer PyAV removed. Passing a numpy float32 array skips that path
@@ -117,18 +167,22 @@ def _transcribe(audio: Path, model: str) -> list[dict]:
     except Exception:
         return []
     step = 30 * 16000
-    for start in range(0, max(len(samples), 1), step):
-        chunk = samples[start:start + step]
-        if chunk.size < 1600:
-            continue
-        try:
-            segments, _info = engine.transcribe(chunk, beam_size=3,
-                                                vad_filter=True)
-            for seg in segments:
-                out.append({"t": round((start + seg.start * 16000) / 16000, 1),
-                            "text": seg.text.strip()[:200]})
-        except Exception as exc:
-            log.warning("transcribe window %s failed: %s", start, exc)
+    with _WHISPER_LOCK:
+        engine = _whisper(model)
+        for start in range(0, max(len(samples), 1), step):
+            chunk = samples[start:start + step]
+            if chunk.size < 1600:
+                continue
+            try:
+                segments, _info = engine.transcribe(chunk, beam_size=3,
+                                                    vad_filter=True)
+                for seg in segments:
+                    out.append({"t": round((start + seg.start * 16000) / 16000, 1),
+                                "text": seg.text.strip()[:200]})
+            except Exception as exc:
+                log.warning("transcribe window %s failed: %s", start, exc)
+        global _WHISPER_USED
+        _WHISPER_USED = time.time()
     return out[:600]
 
 

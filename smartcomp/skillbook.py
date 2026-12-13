@@ -79,6 +79,56 @@ def install_premade(memory) -> dict:
     return {"ok": True, "installed": added, "names": [f"builtin/{n}" for n in PREMADE]}
 
 
+def parameterize_steps(steps: list[dict], intent: dict) -> list[dict]:
+    """Replace concrete URL/file/caption/app literals with reusable placeholders."""
+    mapping: list[tuple[str, str]] = []
+    for key, token in (("url", "{url}"), ("file", "{file}"), ("caption", "{caption}")):
+        val = str((intent or {}).get(key) or "").strip()
+        if len(val) >= 4:
+            mapping.append((val, token))
+    # Longest concrete literal first so substring paths don't half-substitute.
+    mapping.sort(key=lambda item: len(item[0]), reverse=True)
+    out: list[dict] = []
+    for step in steps:
+        if not isinstance(step, dict) or not step.get("tool"):
+            continue
+        args = dict(step.get("args") or {})
+        for k, v in list(args.items()):
+            if isinstance(v, str):
+                nv = v
+                for literal, token in mapping:
+                    if literal in nv:
+                        nv = nv.replace(literal, token)
+                args[k] = nv
+        out.append({"tool": step["tool"], "args": args})
+    return out
+
+
+def fill_placeholders(steps: list[dict], intent: dict) -> list[dict]:
+    """Substitute {url}, {file}, {caption}, {site}, {app} placeholders from intent."""
+    subs = {
+        "{url}": str((intent or {}).get("url") or ""),
+        "{file}": str((intent or {}).get("file") or ""),
+        "{caption}": str((intent or {}).get("caption") or ""),
+        "{site}": str((intent or {}).get("site") or ""),
+        "{app}": str((intent or {}).get("app") or ""),
+    }
+    out: list[dict] = []
+    for step in steps:
+        if not isinstance(step, dict) or not step.get("tool"):
+            continue
+        args = dict(step.get("args") or {})
+        for k, v in list(args.items()):
+            if isinstance(v, str):
+                nv = v
+                for token, real in subs.items():
+                    if token in nv and real:
+                        nv = nv.replace(token, real)
+                args[k] = nv
+        out.append({"tool": step["tool"], "args": args})
+    return out
+
+
 def auto_skill(memory, name: str, steps: list[dict], description: str = "") -> dict:
     """Create a skill from steps that just worked (self-building loop)."""
     clean = [s for s in steps if isinstance(s, dict) and s.get("tool")]

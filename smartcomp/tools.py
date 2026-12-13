@@ -88,6 +88,8 @@ def _describe(el: dict) -> dict:
     cx, cy = _center(el["b"])
     label = el_mod.label_of(el)
     out = {"id": el["id"], "k": el.get("k") or "a", "center": [cx, cy]}
+    if el.get("ref"):
+        out["ref"] = el["ref"]
     if label:
         out["text"] = label[:60]
     return out
@@ -228,8 +230,16 @@ def _compose_description(active: dict | None, windows: list[dict],
     return out
 
 
+def _box_in_rect(box: list[int] | None, rect: list[int]) -> bool:
+    if not box or len(box) < 4:
+        return False
+    cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
+    return rect[0] <= cx <= rect[0] + rect[2] and rect[1] <= cy <= rect[1] + rect[3]
+
+
 def _resolve_element(perception: Perception, element_id: str | None,
-                     label: str | None) -> tuple[dict | None, dict | None]:
+                     label: str | None,
+                     active_rect: list[int] | None = None) -> tuple[dict | None, dict | None]:
     """Address an element by id or by its visible text; (element, error).
 
     The agent speaks in labels ("click Paste") or in ids from a previous
@@ -283,6 +293,10 @@ def _resolve_element(perception: Perception, element_id: str | None,
             elif needle in text:
                 partial.append(el)
     pool = exact or partial
+    if active_rect is not None and pool:
+        in_win = [el for el in pool if _box_in_rect(el.get("b"), active_rect)]
+        if in_win:
+            pool = in_win
     if len(pool) > 1:
         # An accessible node and an OCR line can describe the same control.
         # The tree carries role and action, so it is the reliable target;
@@ -298,6 +312,10 @@ def _resolve_element(perception: Perception, element_id: str | None,
         if resolver is not None:
             exact, partial = resolver(needle)
             pool = exact or partial
+            if active_rect is not None and pool:
+                in_win = [el for el in pool if _box_in_rect(el.get("b"), active_rect)]
+                if in_win:
+                    pool = in_win
         if len(pool) == 1:
             return pool[0], None
         if not pool:
@@ -349,7 +367,7 @@ def _refresh_elements(perception: Perception) -> None:
         except Exception:
             pass
     try:
-        perception.get_changes()
+        perception.get_changes(detect=False)
     except Exception:
         pass
 
@@ -359,9 +377,9 @@ def _refresh_elements(perception: Perception) -> None:
 # opens centred on its parent window, a menu centred on the click).
 REPORT_NEAR_RADIUS = 200
 # And the answer can still be en route when the pass runs: a WM close is
-# an IPC round trip before the prompt maps (measured: the report pass ran
-# 55 ms after close on a fully idle screen, prompt painted after it).
-REPORT_LATE_PAINT_S = 0.5
+# an IPC round trip before the prompt maps. Keep wait crisp so actions
+# stay well under 1 s while slow dialog paints still get a fast follow-up.
+REPORT_LATE_PAINT_S = 0.16
 
 
 def _report_delta(perception: Perception, result: dict,
@@ -383,7 +401,7 @@ def _report_delta(perception: Perception, result: dict,
     in OCR order were scrollback lines while the opened menu fell into
     the dropped count).
     """
-    payload = perception.get_changes()
+    payload = perception.get_changes(detect=False)
     if (at is not None and not payload.get("add") and not payload.get("del")
             and not payload.get("stats", {}).get("tiles")
             and not payload.get("full")):
@@ -394,7 +412,7 @@ def _report_delta(perception: Perception, result: dict,
         # beat, then take one more pass; the retry below still covers the
         # mid-paint cases on top of this.
         time.sleep(REPORT_LATE_PAINT_S)
-        payload = perception.get_changes()
+        payload = perception.get_changes(detect=False)
     stats = payload.get("stats", {})
     moving = stats.get("tiles") and not payload.get("full")
     silent = not payload.get("add") and not payload.get("del")
@@ -410,7 +428,7 @@ def _report_delta(perception: Perception, result: dict,
         # windows repainted around it (Firefox noise beside a late save
         # dialog). One more pass sees the settled paint; capped at one so
         # an animating screen cannot spin.
-        payload = perception.get_changes()
+        payload = perception.get_changes(detect=False)
     delta: dict = {"seq": payload.get("seq"), "full": payload.get("full", False)}
     if payload.get("full"):
         # First pass since startup or reset: every element is "new". Listing
@@ -494,7 +512,7 @@ _ACTIONS_NEEDING_SCREEN = frozenset({
     "do", "guide",
     # input: XTEST events go to the lock screen's grab while locked
     "context_menu", "click_element", "drag_element", "draw_stroke", "scroll",
-    "type_text", "key", "key_down", "key_up",
+    "type_text", "key", "key_down", "key_up", "click_xy",
 })
 # Window management (list/focus/move/close/launch) and the clipboard are NOT
 # part of this set: they reach the host over EWMH/selections and cannot type
@@ -724,7 +742,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             is_err = isinstance(out, dict) and (out.get("ok") is False or out.get("error"))
             if not isinstance(out, dict):
                 out = {"result": out}
-            # Full JSON in the text block keeps plain-text clients (call.py,
+            # Full JSON in the text block keeps plain-text clients (sc CLI,
             # older agents) working; structuredContent gives JSON-native
             # clients like Antigravity real JSON instead of a .txt file.
             text = json.dumps(out, separators=(",", ":"), default=str)
@@ -768,8 +786,12 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     def find(text: str, limit: int = 10) -> dict:
         """Find visible text elements containing `text`; returns ids and centers."""
         needle = text.lower().strip()
+        active_w = next((w for w in wins.list() if w.get("active")), None)
+        active_rect = brain._screen_rect(active_w) if active_w else None
         hits = []
         for el in perception.elements.values():
+            if active_rect is not None and not _box_in_rect(el.get("b"), active_rect):
+                continue
             label = el_mod.label_of(el)
             if needle and needle in label.lower():
                 cx, cy = _center(el["b"])
@@ -887,9 +909,14 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         else:
             img = perception.capturer.capture().bgr
         colors = _dominant_colors(img)
+        del img
         out = _compose_description(
             active, win_list, state.get("elements") or [],
             colors, [native_w, native_h])
+        for key in ("theme_hint", "surface_type", "cursor", "recent_changes",
+                    "blocker", "frame_cleanup", "fps_target"):
+            if key in state:
+                out[key] = state[key]
         return {"ok": True, **out}
 
     @tool
@@ -907,8 +934,13 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
 
         state = brain.observe()
         yaml_state = state.get("yaml") or ""
+        mm = uistate_mod.multimodal_json(state)
         out = {"ok": True, "mode": "fused", "source": "state",
-               "app": state.get("app"), "yaml": yaml_state}
+               "app": state.get("app"), "yaml": yaml_state,
+               "multimodal": mm}
+        for key in ("theme_hint", "surface_type", "cursor", "recent_changes",
+                    "blocker", "frame_cleanup", "fps_target"):
+            out[key] = mm.get(key)
         out.update({k: v for k, v in uistate_mod.compact_json(state).items()
                     if k not in ("app",)})
         explained = _vision().explain(yaml_state,
@@ -973,7 +1005,16 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
                                  (crop.shape[1], crop.shape[0]), output=str(out))
                 size = [crop.shape[1], crop.shape[0]]
         memory.count_screenshot()
-        result = {"ok": True, "path": str(out), "size": size}
+        if not path:
+            transient = sorted(
+                [p for p in memory.session_dir().glob("*.png")
+                 if p.name.startswith(("shot-", "win-"))],
+                key=lambda p: p.stat().st_mtime, reverse=True,
+            )
+            for old in transient[1:]:
+                old.unlink(missing_ok=True)
+        result = {"ok": True, "path": str(out), "size": size,
+                  "frame_cleanup": "immediate_delete_or_overwrite"}
         if window_id:
             result["window"] = target["title"]
             result["window_class"] = target.get("class", "")
@@ -1085,7 +1126,9 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         """
         at = None
         if element_id or label:
-            el, err = _resolve_element(perception, element_id, label)
+            active_w = next((w for w in wins.list() if w.get("active")), None)
+            active_rect = brain._screen_rect(active_w) if active_w else None
+            el, err = _resolve_element(perception, element_id, label, active_rect=active_rect)
             if err:
                 return err
             at = list(_center(el["b"]))
@@ -1116,7 +1159,9 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         result carries `changed` -- popups and menus the click opened arrive
         as element ids in the same call, no polling.
         """
-        el, err = _resolve_element(perception, element_id, label)
+        active_w = next((w for w in wins.list() if w.get("active")), None)
+        active_rect = brain._screen_rect(active_w) if active_w else None
+        el, err = _resolve_element(perception, element_id, label, active_rect=active_rect)
         if err:
             return err
         click_b = _click_box(perception, el)
@@ -1139,6 +1184,20 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
             elif verdict.get("near_target"):
                 result["landed"] = True
         return _report_delta(perception, result, at=[cx, cy]) if report else result
+
+    @tool
+    def click_xy(x: int, y: int, button: str = "left", count: int = 1) -> dict:
+        """Click a point on the host display given in 0-1000 logical space.
+
+        `x`/`y` use the same space as element `bbox`, so a point read off a
+        screenshot can be clicked when a control is drawn but exposes no
+        label or id (icon-only buttons on the web). Prefer click_element for
+        anything that has an addressable element.
+        """
+        px, py = _px(perception, x, y)
+        inp.click(px, py, button=button, count=count)
+        return {"ok": True, "clicked_at": [x, y], "pixels": [px, py],
+                "button": button, "count": count}
 
     @tool
     def draw_stroke(element_id: str, shape: str = "circle", scale: float = 0.6,
@@ -1438,6 +1497,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
                          "another instance",
             }
         launch_args = list(args or [])
+        launch_args += apps_mod.browser_accessibility_args(binary, launch_args)
         if profile == "real":
             base = Path(os.environ.get("SMARTCOMP_STATE_DIR")
                         or Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "smartcomp-profiles"
@@ -1626,10 +1686,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         values = args or {}
         results = []
         for step in skill["steps"]:
-            fn = registry.get(step["tool"])
-            if fn is None:
-                results.append({"tool": step["tool"], "ok": False, "error": "not a tool"})
-                continue
+            tname = step["tool"]
             step_args = dict(step.get("args") or {})
             for k, v in list(step_args.items()):
                 if isinstance(v, str) and v.startswith("{") and v.endswith("}"):
@@ -1639,13 +1696,32 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
                     else:
                         return {"ok": False, "error": f"missing skill arg {{{key}}}",
                                 "skill": name, "provided": list(values)}
-            outcome = fn(**step_args)
+                elif isinstance(v, str) and "{" in v and "}" in v:
+                    nv = v
+                    for vk, vv in values.items():
+                        nv = nv.replace(f"{{{vk}}}", str(vv))
+                    step_args[k] = nv
+
+            fn = registry.get(tname)
+            if fn is not None:
+                outcome = fn(**step_args)
+            elif tname == "goto":
+                outcome = brain._goto(
+                    url=str(step_args.get("url") or ""),
+                    app=str(step_args.get("app") or "firefox"),
+                    profile=str(step_args.get("profile") or ""),
+                )
+            elif tname == "upload":
+                outcome = brain._upload(str(step_args.get("path") or ""))
+            else:
+                results.append({"tool": tname, "ok": False, "error": "not a tool"})
+                continue
             ok = not (isinstance(outcome, dict) and (outcome.get("ok") is False
                                                     or outcome.get("error")))
-            results.append({"tool": step["tool"], "ok": ok})
+            results.append({"tool": tname, "ok": ok})
             if not ok:
                 memory.record_skill_use(name, False)
-                return {"ok": False, "skill": name, "stopped_at": step["tool"],
+                return {"ok": False, "skill": name, "stopped_at": tname,
                         "results": results}
         memory.record_skill_use(name, True)
         return {"ok": True, "skill": name, "steps": len(results)}
@@ -1811,7 +1887,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
     @tool
     def do(goal: str, file: str | None = None, caption: str | None = None,
            url: str | None = None, app: str | None = None,
-           timeout: float = 120.0) -> dict:
+           profile: str | None = None, timeout: float = 120.0) -> dict:
         """Give the whole job to smartcomp and get one report back.
 
         This is the primary tool. Describe the *outcome*; the brain plans,
@@ -1834,7 +1910,7 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
         ``pending: true`` (the task keeps running; use task_status).
         """
         return brain.do(goal, file=file, caption=caption, url=url, app=app,
-                        wait_s=timeout)
+                        profile=profile, wait_s=timeout)
 
     @tool
     def guide(task_id: str, instruction: str,
@@ -1931,7 +2007,13 @@ def register(mcp, perception: Perception, inp: Input, wins: Windows, memory: Mem
                 "seq": state.get("seq"),
                 "elements": len(state.get("elements") or []),
                 "app": state.get("app"),
-                "popups": state.get("popups") or []}
+                "popups": state.get("popups") or [],
+                "surface_type": state.get("surface_type"),
+                "theme_hint": state.get("theme_hint"),
+                "cursor": state.get("cursor"),
+                "blocker": state.get("blocker"),
+                "recent_changes": state.get("recent_changes") or [],
+                "frame_cleanup": state.get("frame_cleanup")}
 
     @tool
     def atspi_tree(window_id: str | None = None,

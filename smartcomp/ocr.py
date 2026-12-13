@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from . import config
+from . import native as native_mod
 
 
 @dataclass
@@ -127,14 +128,16 @@ class Ocr:
         # gain is for busy pages the main pass reads poorly, not for the
         # clean cases the plain pass already handles.
         failed = [line for line in lines if line.conf < gate]
-        if not failed:
+        dark_empty = (not lines) and float(gray.mean()) < 115.0
+        if not failed and not dark_empty:
             return passed
-        if gray.shape[0] * gray.shape[1] > config.OCR_ALT_PASS_MAX_PIXELS:
+        if gray.shape[0] * gray.shape[1] > config.OCR_ALT_PASS_MAX_PIXELS and failed:
             alt_ok = self._strip_rescue(gray, failed, gate)
         else:
-            big = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            scale = 2.0 if gray.shape[0] * gray.shape[1] <= config.OCR_ALT_PASS_MAX_PIXELS else 1.0
+            big = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1.0 else gray
             _, bw = cv2.threshold(255 - big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            alt = self._tesseract_words(bw, 2.0)
+            alt = self._tesseract_words(bw, scale)
             alt_ok = [a for a in alt if a.conf >= gate]
 
         def overlaps(a: TextLine, b: TextLine) -> float:
@@ -235,14 +238,13 @@ class Ocr:
 
     @staticmethod
     def _tesseract_words(gray: np.ndarray, scale: float) -> list[TextLine]:
+        c_words = native_mod.ocr_words(gray, psm=11)
+        if c_words is not None:
+            return _cluster_lines(c_words, scale)
         ok, buf = cv2.imencode(".png", gray)
         if not ok:
             return []
         try:
-            # oem 1 = LSTM only; the legacy engine roughly doubles the runtime
-            # for no accuracy gain on UI text. OMP_THREAD_LIMIT=1 matters far
-            # more: letting tesseract use all 4 threads on this i3 takes the
-            # same 700x300 crop from 0.9 s to 13.6 s (measured, see README).
             env = dict(os.environ, OMP_THREAD_LIMIT="1")
             proc = subprocess.run(
                 ["tesseract", "-", "-", "--oem", "1", "--psm", "11", "--dpi", "96",
@@ -256,8 +258,7 @@ class Ocr:
             return []
         if proc.returncode != 0:
             return []
-        lines = _parse_tsv(proc.stdout.decode("utf-8", "replace"), scale)
-        return lines
+        return _parse_tsv(proc.stdout.decode("utf-8", "replace"), scale)
 
 
 def _rapid_items(result):

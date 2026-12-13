@@ -30,6 +30,7 @@ exactly which of those is available instead of pretending.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -134,8 +135,7 @@ def _deps() -> dict:
     ok = {}
     for name in ("torch", "transformers", "peft"):
         try:
-            __import__(name)
-            ok[name] = True
+            ok[name] = importlib.util.find_spec(name) is not None
         except Exception:
             ok[name] = False
     return ok

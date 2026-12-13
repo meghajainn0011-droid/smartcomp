@@ -37,6 +37,30 @@ APP_ALLOWLIST = {
     "image-viewer": "ristretto",
 }
 
+
+def _ensure_firefox_a11y(profile_dir: Path) -> None:
+    """Allow Firefox accessibility bridge (never force-disable) in a cloned profile."""
+    prefs = profile_dir / "prefs.js"
+    try:
+        text = prefs.read_text(errors="ignore") if prefs.exists() else ""
+        if 'accessibility.force_disabled", 1' in text:
+            text = text.replace('accessibility.force_disabled", 1', 'accessibility.force_disabled", 0')
+            prefs.write_text(text)
+        elif "accessibility.force_disabled" not in text:
+            with prefs.open("a") as fh:
+                fh.write('\nuser_pref("accessibility.force_disabled", 0);\n')
+    except OSError:
+        pass
+
+
+def browser_accessibility_args(binary: str, existing: list[str] | None = None) -> list[str]:
+    """Return Chromium/Brave flags required to expose web DOM over AT-SPI2."""
+    if binary not in ("brave-browser", "chromium", "google-chrome"):
+        return []
+    if "--force-renderer-accessibility" in (existing or ()):
+        return []
+    return ["--force-renderer-accessibility"]
+
 _MOZLZ4_MAGIC = b"mozLz40\0"
 
 
@@ -154,6 +178,7 @@ def clone_profile(binary: str, dest: Path) -> list[str]:
         if not (target / "prefs.js").exists():
             shutil.copytree(src, target, ignore=shutil.ignore_patterns(*_PROFILE_SKIP),
                             dirs_exist_ok=True)
+        _ensure_firefox_a11y(target)
         return ["-profile", str(target)]
     found = _chromium_profile(binary)
     if found is None:
