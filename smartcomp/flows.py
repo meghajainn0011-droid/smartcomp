@@ -245,6 +245,41 @@ def _cond_terms(cond: str) -> list[str]:
     return out or [cond.strip()]
 
 
+_BATCH_SKILL_RE = re.compile(
+    r"^(?:add|select|pick|choose|enter|type|write)\s+(?:all\s+|the\s+|up\s+to\s+\d+\s+)?"
+    r"(?:skills?|options?|items?|tags?)(?:\s+(?:like|such\s+as|named|:))?\s+(.+)$",
+    re.I,
+)
+
+
+def _split_items(raw: str) -> tuple[list[str], bool]:
+    txt = (raw or "").strip()
+    save = False
+    m_save = re.search(r"(?:,|\s+and|\s+then)\s+(?:click\s+)?save\s*$", txt, re.I)
+    if m_save:
+        save = True
+        txt = txt[:m_save.start()].strip()
+    parts = [p.strip(" \"'.") for p in re.split(r"\s*,\s*|\s+\band\b\s+", txt) if p.strip(" \"'.")]
+    # Ignore trailing generic qualifiers like "select all" if present
+    cleaned = [p for p in parts if p.lower() not in ("select", "select all", "all", "matching", "options")]
+    return cleaned, save
+
+
+def _write_select_milestone(idx: int, items: list[str], into: str = "",
+                            max_per_item: int = 5, save: bool = False) -> dict:
+    return {
+        "name": f"write-select-{idx}",
+        "do": ("write_and_select", {
+            "items": items,
+            "into": (into or "").strip(" \"'"),
+            "max_per_item": max_per_item,
+            "save": save,
+        }),
+        "until": ("step_ok", f"write-select-{idx}"),
+        "timeout_s": max(20, len(items) * 8 + 8),
+    }
+
+
 def _parse_single_clause(clause: str, idx: int, intent: dict,
                          clauses: list[str] | None = None,
                          pending_open_app: str | None = None) -> tuple[list[dict] | None, str | None]:
@@ -358,6 +393,29 @@ def _parse_single_clause(clause: str, idx: int, intent: dict,
             },
         ], pending_open_app)
 
+    m_batch = _BATCH_SKILL_RE.match(clause.strip())
+    if m_batch:
+        items, save = _split_items(m_batch.group(1))
+        if items:
+            return ([_write_select_milestone(idx, items, into="skills", max_per_item=5, save=save)], pending_open_app)
+
+    if re.match(r"^(?:go\s+next|move\s+forward|forward|next|continue|proceed)$", cl_low):
+        return ([{
+            "name": f"next-{idx}",
+            "do": ("click_spec", _parse_click_spec("next")),
+            "until": ("step_ok", f"next-{idx}"),
+            "timeout_s": 14,
+        }], pending_open_app)
+
+    if re.match(r"^(?:apply(?:\s+now)?|submit(?:\s+application)?|save(?:\s+changes)?)$", cl_low):
+        spec = _parse_click_spec(cl_low)
+        return ([{
+            "name": f"cta-{idx}",
+            "do": ("click_spec", spec),
+            "until": ("step_ok", f"cta-{idx}"),
+            "timeout_s": 14,
+        }], pending_open_app)
+
     if re.match(r"^follow(?:\s+the\s+(?:profile|account|creator))?$", cl_low):
         return ([{
             "name": f"follow-{idx}",
@@ -393,20 +451,33 @@ def _parse_single_clause(clause: str, idx: int, intent: dict,
     return (None, pending_open_app)
 
 
+def _is_select_followup(clause: str) -> tuple[bool, int]:
+    low = (clause or "").strip().lower()
+    if re.match(r"^(?:select|pick|choose|check)(?:\s+(?:it|them|all|matching|options?|results?|first\s+\d+|top\s+\d+|\d+))?(?:\s+(?:options?|results?|matches?|items?))?$", low):
+        m_num = re.search(r"\b(\d+)\b", low)
+        return True, (int(m_num.group(1)) if m_num else 5)
+    return False, 5
+
+
 def pipeline_for(goal: str, intent: dict) -> dict | None:
     """Parse one compound user goal (with optional if/else branches) into sequential milestones."""
     low_goal = (goal or "").lower()
-    if _OPEN_ENDED_RE.search(low_goal) and not any(t in low_goal for t in ("->", ";", "if ")):
+    is_batch_goal = bool(_BATCH_SKILL_RE.search(goal or "")) or bool(
+        re.search(r"\b(?:write|type|search|enter)\b.+\b(?:and|then)\s+(?:select|pick|choose)\b", low_goal)
+    )
+    if _OPEN_ENDED_RE.search(low_goal) and not any(t in low_goal for t in ("->", ";", "if ")) and not is_batch_goal:
         return None
     clauses = _split_clauses(goal)
     has_spatial = bool(_SPATIAL_RE.search(low_goal) or any(c in low_goal for c in _COLOR_WORDS))
-    if len(clauses) < 2 and not has_spatial and not intent.get("file") and not _match_cond(goal):
+    if len(clauses) < 2 and not has_spatial and not intent.get("file") and not _match_cond(goal) and not is_batch_goal:
         return None
 
     milestones: list[dict] = []
     pending_open_app: str | None = intent.get("app")
     unmatched = 0
-    for idx, clause in enumerate(clauses):
+    idx = 0
+    while idx < len(clauses):
+        clause = clauses[idx]
         m_cond = _match_cond(clause)
         if m_cond:
             cond_raw, then_raw, else_raw = m_cond.group(1), m_cond.group(2), m_cond.group(3)
@@ -423,21 +494,41 @@ def pipeline_for(goal: str, intent: dict) -> dict | None:
                     "until": ("always", None),
                     "timeout_s": 10,
                 })
+                idx += 1
                 continue
         parsed, pending_open_app = _parse_single_clause(
             clause, idx, intent, clauses=clauses, pending_open_app=pending_open_app
         )
+        # Fuse "write/type/search X [into Y]; select [matching/all/top N]" (+ optional trailing "save")
+        if parsed and len(parsed) >= 1 and parsed[0]["do"][0] == "type" and idx + 1 < len(clauses):
+            is_sel, max_n = _is_select_followup(clauses[idx + 1])
+            if is_sel:
+                _, flds, raw_txt = parsed[0]["do"]
+                items, save_tail = _split_items(raw_txt)
+                if items:
+                    into = flds[0] if flds else ""
+                    if idx + 2 < len(clauses) and clauses[idx + 2].strip().lower() in ("save", "click save"):
+                        save_tail = True
+                        idx += 1
+                    milestones.append(_write_select_milestone(idx, items, into=into, max_per_item=max_n, save=save_tail))
+                    idx += 2
+                    continue
         if parsed is None:
             unmatched += 1
         else:
             milestones.extend(parsed)
+        idx += 1
 
     if unmatched > 0:
         return None
 
     if len(milestones) >= 2 or (
         len(milestones) == 1
-        and (has_spatial or milestones[0].get("if") or milestones[0]["do"][0] == "upload_smart")
+        and (
+            has_spatial
+            or milestones[0].get("if")
+            or milestones[0]["do"][0] in ("upload_smart", "write_and_select")
+        )
     ):
         url_val = intent.get("url") or next(
             (m["do"][1] for m in milestones if m["do"][0] == "goto"), ""

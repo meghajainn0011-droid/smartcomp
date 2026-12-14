@@ -286,6 +286,126 @@ class TestSpecCompliance(unittest.TestCase):
             sent_labels = b.llm.choose.call_args[0][2]
             self.assertNotIn("Follow Naukri.com on Facebook", sent_labels)
 
+    def test_colored_pill_ocr_reads_white_text_on_orange_and_blue_buttons(self):
+        import cv2
+        import numpy as np
+        from smartcomp.ocr import Ocr
+
+        img = np.full((320, 760, 3), 255, dtype=np.uint8)
+        # Amazon orange (#ff6200 -> BGR 0,98,255) pill & LinkedIn blue (#0a66c2 -> BGR 194,102,10) pill
+        cv2.rectangle(img, (40, 60), (240, 120), (0, 98, 255), -1)
+        cv2.putText(img, "Apply now", (68, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.rectangle(img, (320, 170), (520, 230), (194, 102, 10), -1)
+        cv2.putText(img, "Continue", (358, 208), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+        lines = Ocr().read(img)
+        joined = " ".join(l.text.lower() for l in lines)
+        self.assertIn("apply", joined)
+        self.assertIn("continue", joined)
+
+    def test_semantic_matching_and_auto_scroll_for_offscreen_button(self):
+        from smartcomp import flows as flows_mod, memory as memory_mod, weights as weights_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = memory_mod.Memory(path=Path(tmp) / "m.db")
+            b = brain.Brain({}, mem, mock.Mock(), None, events.Bus())
+            b.weights = weights_mod.Weights(path=Path(tmp) / "w.json")
+            b.llm = mock.Mock()
+            b.llm.available.return_value = False
+
+            st_apply = {"elements": [
+                {"id": "t1", "k": "t", "r": "", "x": "How to apply to jobs", "b": [100, 200, 180, 14]},
+                {"id": "btn_app", "k": "a", "r": "button", "n": "Apply now", "b": [820, 310, 100, 38]},
+            ]}
+            hit = b._find(st_apply, ["apply"], allow_semantic=True)
+            self.assertEqual(hit["id"], "btn_app")
+
+            st_cont = {"elements": [
+                {"id": "btn_cont", "k": "a", "r": "button", "n": "Continue", "b": [700, 820, 90, 34]},
+            ]}
+            hit2 = b._find_spec(st_cont, flows_mod._parse_click_spec("next"))
+            self.assertEqual(hit2["id"], "btn_cont")
+
+            # Auto-scroll test: Submit application missing on initial screen, appears after scroll.
+            scrolled = {"count": 0}
+            wins = mock.Mock()
+            wins.list.return_value = [{"id": "0x1", "comm": "firefox-esr", "title": "Amazon A to Z", "x": 0, "y": 0, "w": 1920, "h": 1080, "active": True}]
+
+            def click_tool(element_id=None, label=None, report=False, **_kw):
+                return {"ok": True, "args": {"element_id": element_id}}
+
+            def scroll_tool(clicks=0, **_kw):
+                scrolled["count"] += 1
+                return {"ok": True}
+
+            b2 = brain.Brain({"click_element": click_tool, "scroll": scroll_tool}, mem, wins, None, events.Bus())
+            b2.weights = weights_mod.Weights(path=Path(tmp) / "w2.json")
+            b2.llm = mock.Mock()
+            b2.llm.available.return_value = False
+
+            def fake_observe(**_kw):
+                if scrolled["count"] == 0:
+                    return {"app": {"title": "Amazon A to Z"}, "elements": [
+                        {"id": "q1", "k": "t", "r": "", "x": "Basic details", "b": [440, 300, 90, 14]},
+                    ]}
+                return {"app": {"title": "Amazon A to Z"}, "elements": [
+                    {"id": "sub_btn", "k": "a", "r": "button", "n": "Submit application", "b": [720, 920, 120, 36]},
+                ]}
+
+            b2.observe = fake_observe
+            task = brain.Task("scroll down and submit application", brain.parse_intent("submit"))
+            # Direct pipeline "click submit -> read screen" when submit starts off-screen:
+            task2 = brain.Task("click next; read screen", brain.parse_intent("click next"))
+            b2.observe = lambda **_kw: (
+                {"app": {"title": "Amazon A to Z"}, "elements": [{"id": "q1", "k": "t", "r": "", "x": "Form top", "b": [440, 200, 80, 14]}]}
+                if scrolled["count"] == 0 else
+                {"app": {"title": "Amazon A to Z"}, "elements": [{"id": "c1", "k": "a", "r": "button", "n": "Continue", "b": [720, 900, 90, 34]}]}
+            )
+            res = b2._run(task2)
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(scrolled["count"], 1)
+
+    def test_write_and_select_batch_skills_pipeline_and_native_smooth_move(self):
+        from smartcomp import flows as flows_mod, memory as memory_mod, native as native_mod, weights as weights_mod
+
+        goal1 = "add skills Support, Operations and save"
+        f1 = flows_mod.pipeline_for(goal1, brain.parse_intent(goal1))
+        self.assertIsNotNone(f1)
+        self.assertEqual(f1["milestones"][0]["do"][0], "write_and_select")
+        self.assertEqual(f1["milestones"][0]["do"][1]["items"], ["Support", "Operations"])
+
+        goal2 = "write Python and select"
+        f2 = flows_mod.pipeline_for(goal2, brain.parse_intent(goal2))
+        self.assertIsNotNone(f2)
+        self.assertEqual(f2["milestones"][0]["do"][0], "write_and_select")
+        self.assertEqual(f2["milestones"][0]["do"][1]["items"], ["Python"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = memory_mod.Memory(path=Path(tmp) / "m.db")
+            typed, clicked = [], []
+            b = brain.Brain({
+                "click_element": lambda element_id=None, **_k: (clicked.append(element_id) or {"ok": True}),
+                "key": lambda combo=None, **_k: {"ok": True},
+                "type_text": lambda text="", **_k: (typed.append(text) or {"ok": True}),
+            }, mem, mock.Mock(), None, events.Bus())
+            b.weights = weights_mod.Weights(path=Path(tmp) / "w.json")
+            b.observe = lambda **_k: {"elements": [
+                {"id": "inp", "k": "a", "r": "entry", "n": "Q Search", "b": [640, 310, 260, 28]},
+                {"id": "opt1", "k": "a", "r": "check box", "n": "Customer Support", "b": [640, 370, 180, 22]},
+                {"id": "opt2", "k": "a", "r": "check box", "n": "Cloud Operations", "b": [640, 410, 180, 22]},
+                {"id": "sav", "k": "a", "r": "button", "n": "Save", "b": [640, 500, 70, 30]},
+            ]}
+            out = b._write_and_select({"items": ["Support", "Operations"], "into": "skills", "save": True}, b.observe())
+            self.assertTrue(out["ok"])
+            self.assertEqual(typed, ["Support", "Operations"])
+            self.assertIn("opt1", clicked)
+            self.assertIn("opt2", clicked)
+            self.assertIn("sav", clicked)
+
+        lib = native_mod._load()
+        self.assertIsNotNone(lib)
+        self.assertTrue(hasattr(lib, "sc_x11_smooth_move"))
+
+
 
 
 

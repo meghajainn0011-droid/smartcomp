@@ -87,11 +87,30 @@ class Input:
             return q.root_x, q.root_y
 
     # -- pointer ----------------------------------------------------------
-    def move(self, x: int, y: int) -> None:
+    def move(self, x: int, y: int, smooth: bool = True, duration_ms: int = 85) -> None:
         c_in = getattr(self, "_c_in", None)
-        if c_in is not None and c_in.available and c_in.move(x, y):
+        if c_in is not None and c_in.available and c_in.move(x, y, duration_ms=(duration_ms if smooth else 0)):
             return
         with self._xlock():
+            if smooth:
+                try:
+                    q = self._d.screen().root.query_pointer()
+                    if isinstance(q.root_x, int) and isinstance(q.root_y, int):
+                        rx, ry = q.root_x, q.root_y
+                        dx, dy = int(x) - rx, int(y) - ry
+                        if dx * dx + dy * dy > 64:
+                            steps = 10
+                            step_s = max(0.004, (duration_ms / 1000.0) / steps)
+                            for i in range(1, steps + 1):
+                                t = i / steps
+                                ease = t * t * (3.0 - 2.0 * t)
+                                xtest.fake_input(self._d, X.MotionNotify,
+                                                 x=int(rx + dx * ease), y=int(ry + dy * ease))
+                                self._d.sync()
+                                time.sleep(step_s)
+                            return
+                except Exception:
+                    pass
             xtest.fake_input(self._d, X.MotionNotify, x=int(x), y=int(y))
             self._d.sync()
 

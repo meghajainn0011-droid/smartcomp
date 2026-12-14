@@ -195,9 +195,21 @@ def trim_heap() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception:
         pass
+def _default_lora() -> str:
+    env_val = os.environ.get("SMARTCOMP_BRAIN_LORA", "").strip()
+    if env_val:
+        return env_val
+    lora_root = Path(os.environ.get("SMARTCOMP_STATE_DIR", Path.home() / ".local" / "state" / APP_NAME)) / "lora"
+    if lora_root.is_dir():
+        ggufs = sorted(lora_root.glob("run-*/adapter.gguf"))
+        if ggufs:
+            return str(ggufs[-1])
+    return ""
+
+
 # A LoRA adapter trained by training.py is loaded next to the base weights;
 # this is how "edited weights" reach the running daemon.
-BRAIN_LORA = os.environ.get("SMARTCOMP_BRAIN_LORA", "")
+BRAIN_LORA = _default_lora()
 # Steps a brain task may take before it stops and reports instead of looping.
 BRAIN_MAX_STEPS = env_int("SMARTCOMP_BRAIN_MAX_STEPS", 25)
 # Consecutive steps with no observable progress before the brain escalates.

@@ -494,12 +494,56 @@ int32_t sc_x11_pointer(void *handle, int32_t *out_x, int32_t *out_y) {
     return 0;
 }
 
+static void _smooth_glide_locked(ScInputCtx *ctx, int32_t x, int32_t y, int32_t duration_ms) {
+    Window rw = None, cw = None;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    if (!XQueryPointer(ctx->dpy, DefaultRootWindow(ctx->dpy),
+                       &rw, &cw, &rx, &ry, &wx, &wy, &mask)) {
+        XTestFakeMotionEvent(ctx->dpy, ctx->screen, x, y, CurrentTime);
+        XFlush(ctx->dpy);
+        return;
+    }
+    int32_t dx = x - rx;
+    int32_t dy = y - ry;
+    double dist = hypot((double)dx, (double)dy);
+    if (dist <= 8.0 || duration_ms <= 0) {
+        XTestFakeMotionEvent(ctx->dpy, ctx->screen, x, y, CurrentTime);
+        XFlush(ctx->dpy);
+        return;
+    }
+    int32_t steps = (int32_t)(dist / 36.0) + 6;
+    if (steps < 8) steps = 8;
+    if (steps > 18) steps = 18;
+    int32_t ms = duration_ms;
+    if (ms < 45) ms = 45;
+    if (ms > 150) ms = 150;
+    useconds_t step_us = (useconds_t)((ms * 1000) / steps);
+    for (int32_t i = 1; i <= steps; ++i) {
+        double t = (double)i / (double)steps;
+        double ease = t * t * (3.0 - 2.0 * t);  /* smoothstep cubic ease */
+        int32_t px = rx + (int32_t)llround((double)dx * ease);
+        int32_t py = ry + (int32_t)llround((double)dy * ease);
+        XTestFakeMotionEvent(ctx->dpy, ctx->screen, px, py, CurrentTime);
+        XFlush(ctx->dpy);
+        if (i < steps && step_us > 0) usleep(step_us);
+    }
+}
+
+int32_t sc_x11_smooth_move(void *handle, int32_t x, int32_t y, int32_t duration_ms) {
+    ScInputCtx *ctx = (ScInputCtx *)handle;
+    if (!ctx || !ctx->dpy) return -1;
+    pthread_mutex_lock(&ctx->lock);
+    _smooth_glide_locked(ctx, x, y, duration_ms > 0 ? duration_ms : 85);
+    pthread_mutex_unlock(&ctx->lock);
+    return 0;
+}
+
 int32_t sc_x11_move(void *handle, int32_t x, int32_t y) {
     ScInputCtx *ctx = (ScInputCtx *)handle;
     if (!ctx || !ctx->dpy) return -1;
     pthread_mutex_lock(&ctx->lock);
-    XTestFakeMotionEvent(ctx->dpy, ctx->screen, x, y, CurrentTime);
-    XFlush(ctx->dpy);
+    _smooth_glide_locked(ctx, x, y, 75);
     pthread_mutex_unlock(&ctx->lock);
     return 0;
 }
@@ -512,9 +556,8 @@ int32_t sc_x11_click_burst(
     if (button < 1 || button > 7) button = 1;
     pthread_mutex_lock(&ctx->lock);
     if (x >= 0 && y >= 0) {
-        XTestFakeMotionEvent(ctx->dpy, ctx->screen, x, y, CurrentTime);
-        XFlush(ctx->dpy);
-        if (interval_us > 0) usleep(4000);
+        _smooth_glide_locked(ctx, x, y, interval_us > 0 ? 85 : 0);
+        if (interval_us > 0) usleep(8000);
     }
     for (int32_t i = 0; i < count; ++i) {
         XTestFakeButtonEvent(ctx->dpy, (unsigned int)button, True, CurrentTime);

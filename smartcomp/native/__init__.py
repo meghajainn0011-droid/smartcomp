@@ -101,6 +101,8 @@ def _load() -> ctypes.CDLL | None:
         lib.sc_x11_pointer.restype = ctypes.c_int32
         lib.sc_x11_move.argtypes = [vp, ctypes.c_int32, ctypes.c_int32]
         lib.sc_x11_move.restype = ctypes.c_int32
+        lib.sc_x11_smooth_move.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        lib.sc_x11_smooth_move.restype = ctypes.c_int32
         lib.sc_x11_click_burst.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
         lib.sc_x11_click_burst.restype = ctypes.c_int32
         lib.sc_x11_scroll.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
@@ -314,8 +316,12 @@ class X11Input:
             return None
         return int(x.value), int(y.value)
 
-    def move(self, x: int, y: int) -> bool:
-        return bool(self._handle and self._lib and self._lib.sc_x11_move(self._handle, int(x), int(y)) == 0)
+    def move(self, x: int, y: int, duration_ms: int = 85) -> bool:
+        if not self._handle or not self._lib:
+            return False
+        if duration_ms > 0:
+            return self._lib.sc_x11_smooth_move(self._handle, int(x), int(y), int(duration_ms)) == 0
+        return self._lib.sc_x11_move(self._handle, int(x), int(y)) == 0
 
     def click_burst(self, x: int, y: int, button: int = 1, count: int = 1, interval_us: int = 12000) -> bool:
         if not self._handle or not self._lib:

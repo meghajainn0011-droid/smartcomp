@@ -46,7 +46,11 @@ log = logging.getLogger("smartcomp.llm")
 # label list. Longer prompts measured 3x slower for no accuracy gain.
 EXAMPLES = (
     'Buttons: Save, Cancel | Goal: keep the file | -> {"action":"click","target":"Save"}\n'
+    'Buttons: Continue, Back | Goal: go next in application | -> {"action":"click","target":"Continue"}\n'
+    'Buttons: Apply now, Description | Goal: click apply | -> {"action":"click","target":"Apply now"}\n'
+    'Buttons: Question 1, Progress will be auto-saved | Goal: submit application | -> {"action":"scroll","direction":"down"}\n'
     'Buttons: Search input, Home | Goal: search kolkata | -> {"action":"type","target":"Search input","text":"kolkata"}\n'
+    'Buttons: Python Programming, Cancel | Tried: type Python -> ok | Goal: write Python and select | -> {"action":"click","target":"Python Programming"}\n'
     'Buttons: Follow, Message | Goal: follow account | -> {"action":"click","target":"Follow"}\n'
     'Buttons: Following, Message | Tried: click Follow -> ok | Goal: follow account | -> {"action":"done","summary":"Followed"}'
 )
@@ -56,7 +60,8 @@ ACTIONS = ["click", "type", "key", "open", "goto", "scroll", "upload", "wait", "
 
 def build_prompt(goal: str, milestone: str, labels: list[str],
                  history: list[str] | None = None,
-                 guidance: list[str] | None = None) -> str:
+                 guidance: list[str] | None = None,
+                 screen_ctx: str = "") -> str:
     """The exact prompt used at inference -- training reuses it verbatim.
 
     Ranked/bounded to fit safely inside SMARTCOMP_BRAIN_CTX without overflowing.
@@ -64,8 +69,10 @@ def build_prompt(goal: str, milestone: str, labels: list[str],
     short_goal = (goal or "").strip()[:360]
     short_step = (milestone or "").strip()[:120]
     kept_labels = [str(l).strip()[:40] for l in labels if str(l).strip()][:18]
-    lines = [f"Goal: {short_goal}", f"Step: {short_step}",
-             f"Buttons: {', '.join(kept_labels)}"]
+    lines = [f"Goal: {short_goal}", f"Step: {short_step}"]
+    if screen_ctx:
+        lines.append(f"Screen: {str(screen_ctx).strip()[:100]}")
+    lines.append(f"Buttons: {', '.join(kept_labels)}")
     if guidance:
         lines.append("Agent guidance: " + " | ".join(str(g)[:120] for g in guidance[-2:]))
     if history:
@@ -167,7 +174,8 @@ class LocalLLM:
     # -- inference --------------------------------------------------------
     def choose(self, goal: str, milestone: str, labels: list[str],
                history: list[str] | None = None,
-               guidance: list[str] | None = None) -> dict | None:
+               guidance: list[str] | None = None,
+               screen_ctx: str = "") -> dict | None:
         """Pick one action, restricted to the labels the screen actually has.
 
         This is the grounded call the brain uses: the schema's ``target`` enum
@@ -194,7 +202,7 @@ class LocalLLM:
             },
             "required": ["action"],
         }
-        prompt = build_prompt(goal, milestone, labels, history, guidance)
+        prompt = build_prompt(goal, milestone, labels, history, guidance, screen_ctx=screen_ctx)
         return self._call(prompt, schema)
 
     def ask(self, prompt: str, system: str | None = None,

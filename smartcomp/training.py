@@ -196,7 +196,7 @@ def finetune(base_model: str = "HuggingFaceTB/SmolLM2-135M-Instruct",
         out.loss.backward()
         opt.step()
         opt.zero_grad()
-        losses.append(float(out.loss))
+        losses.append(float(out.loss.detach()))
     out_dir = lora_dir() / time.strftime("run-%Y%m%d-%H%M%S")
     model.save_pretrained(str(out_dir))
     tok.save_pretrained(str(out_dir))

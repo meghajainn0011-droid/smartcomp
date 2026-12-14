@@ -36,6 +36,7 @@ what improves is a learned policy + skill library, not transformer weights.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -52,6 +53,38 @@ from . import uistate
 from . import weights as weights_mod
 
 log = logging.getLogger("smartcomp.brain")
+
+_SEMANTIC_GROUPS: dict[str, tuple[str, ...]] = {
+    "next": (
+        "next", "continue", "save and continue", "save & continue", "proceed",
+        "forward", "move forward", "review", "review and submit", "review & submit",
+        "submit", "submit application",
+    ),
+    "forward": ("forward", "next", "continue", "save and continue", "proceed"),
+    "continue": ("continue", "next", "save and continue", "proceed", "submit"),
+    "apply": ("apply", "apply now", "easy apply", "quick apply", "apply on company site", "submit application"),
+    "submit": ("submit", "submit application", "send application", "finish", "complete", "confirm"),
+    "save": ("save", "save changes", "save & close", "done", "update"),
+    "accept": ("accept", "accept all", "i understand", "agree", "allow all", "consent", "got it", "ok"),
+    "search": ("search", "find", "q search", "search input", "search jobs", "type to search", "filter"),
+    "close": ("close", "dismiss", "cancel", "no thanks", "not now", "skip"),
+}
+
+
+def _expand_semantic_terms(terms: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in terms:
+        low = _norm(raw)
+        if not low:
+            continue
+        if low not in out:
+            out.append(low)
+        for key, syns in _SEMANTIC_GROUPS.items():
+            if low == key or re.search(rf"\b{re.escape(key)}\b", low):
+                for s in syns:
+                    if s not in out:
+                        out.append(s)
+    return out
 
 BROWSERS = ("firefox", "chromium", "brave")
 STOP_WORDS = {"the", "a", "an", "to", "on", "in", "of", "and", "then", "please",
@@ -738,8 +771,8 @@ class Brain:
                     decision = self._guidance_decision(guidance_notes[-1], state)
                 if decision is None:
                     decision = self._milestone_decision(ms, state, intent, history=history)
-                if decision is None and (ms.get("do") or (None,))[0] == "click_spec":
-                    spec = ms["do"][1] or {}
+                if decision is None and (ms.get("do") or (None,))[0] in ("click_spec", "click"):
+                    spec = ms["do"][1] if isinstance(ms["do"][1], dict) else {"terms": ms["do"][1] if isinstance(ms["do"][1], list) else [str(ms["do"][1] or "")]}
                     retry_key = f"detect_retry:{milestone_index}"
                     if retry_key not in history:
                         history.append(retry_key)
@@ -753,6 +786,21 @@ class Brain:
                                 config.trim_heap()
                             except Exception:
                                 pass
+                    # Off-screen auto-scan: scroll down (up to 3 times) and watch live Gaze
+                    # until offscreen buttons/fields come into view before ever giving up.
+                    if decision is None:
+                        scroll_tries = sum(1 for h in history if h == f"autoscroll:{milestone_index}")
+                        has_scroll_surface = bool(_obs_wid or self._window_for(intent.get("app") or "firefox"))
+                        if has_scroll_surface and scroll_tries < 3 and "scroll" in self.registry:
+                            history.append(f"autoscroll:{milestone_index}")
+                            self._tool("scroll", {"clicks": -7, "report": False})
+                            self._wait_gaze_settle(timeout_s=0.6)
+                            cached_state = (self.observe(detect=True, window_id=_obs_wid)
+                                            if _obs_wid else self.observe(detect=True))
+                            state = cached_state
+                            decision = self._milestone_decision(ms, cached_state, intent, history=history)
+                            if decision is not None:
+                                cached_state = None
                     if decision is None:
                         target_desc = spec.get("raw") or ", ".join(spec.get("terms") or []) or ms.get("name")
                         return self._escalate(
@@ -799,16 +847,21 @@ class Brain:
             # Verified decisions become training traces -- this is where the
             # "weights get edited" data comes from (training.record).
             if decision.get("_labels") and (decision.get("from_llm")
-                                            or decision.get("from_guidance")):
+                                            or decision.get("from_guidance")
+                                            or decision.get("from_semantic")):
                 from . import training as training_mod
 
                 milestone_name = (milestones[milestone_index].get("name")
                                   if milestone_index < len(milestones) else "step")
+                source = ("guidance" if decision.get("from_guidance")
+                          else "llm" if decision.get("from_llm")
+                          else "semantic")
                 training_mod.record(task.goal, milestone_name,
                                     decision["_labels"], decision,
                                     bool(outcome.get("ok")),
-                                    source=("guidance" if decision.get("from_guidance")
-                                            else "llm"))
+                                    source=source)
+            if outcome.get("ok") and decision.get("action") in ("click", "type", "write_and_select"):
+                self.weights.observe(task.goal, f"{decision.get('action')}:{decision.get('target') or decision.get('into') or ''}", True)
             task.steps.append({
                 "tool": outcome.get("tool"),
                 "args": outcome.get("args") or {},
@@ -945,17 +998,23 @@ class Brain:
             profile = intent.get("profile") or ("real" if intent.get("file") else "")
             return {"action": "goto", "url": url, "app": app, "profile": profile}
         if kind == "click":
-            element = self._find(state, target or [])
+            element = self._find(state, target or [], allow_semantic=True)
             if element is None:
                 return None
             return {"action": "click", "target": element.get("n") or element.get("x"),
-                    "element_id": element["id"]}
+                    "element_id": element["id"], "from_semantic": True,
+                    "_labels": [str(e.get("n") or e.get("x") or "")
+                                for e in state.get("elements") or []][:24]}
         if kind == "click_spec":
             element = self._find_spec(state, target or {})
             if element is None:
                 return None
             return {"action": "click", "target": element.get("n") or element.get("x"),
-                    "element_id": element["id"]}
+                    "element_id": element["id"], "from_semantic": True,
+                    "_labels": [str(e.get("n") or e.get("x") or "")
+                                for e in state.get("elements") or []][:24]}
+        if kind == "write_and_select":
+            return {"action": "write_and_select", "spec": target or {}}
         if kind == "upload_smart":
             fpath = self._fill(target, intent)
             if self._file_dialog() is not None:
@@ -1013,7 +1072,7 @@ class Brain:
             match = re.search(rf"{verb}\s+(?:on\s+)?(?:the\s+)?[\"']?([\w .:+-]{{2,40}})",
                               low)
             if match:
-                element = self._find(state, [match.group(1).strip(" .\"'")])
+                element = self._find(state, [match.group(1).strip(" .\"'")], allow_semantic=True)
                 if element:
                     return {"action": "click",
                             "target": element.get("n") or element.get("x"),
@@ -1208,10 +1267,19 @@ class Brain:
         if not labels:
             return None
         self.stats["llm_calls"] += 1
-        reply = self.llm.choose(
-            task.goal, step, labels, history=history,
-            guidance=(guidance_override if guidance_override is not None else task.guidance),
-        )
+        app_info = state.get("app") or {}
+        screen_ctx = f"{app_info.get('comm') or ''}: {app_info.get('title') or state.get('focused') or ''}".strip(": ")
+        try:
+            reply = self.llm.choose(
+                task.goal, step, labels, history=history,
+                guidance=(guidance_override if guidance_override is not None else task.guidance),
+                screen_ctx=screen_ctx,
+            )
+        except TypeError:
+            reply = self.llm.choose(
+                task.goal, step, labels, history=history,
+                guidance=(guidance_override if guidance_override is not None else task.guidance),
+            )
         if not reply:
             return None
         action = str(reply.get("action") or "").lower()
@@ -1223,9 +1291,9 @@ class Brain:
             return {"action": "stuck",
                     "reason": "local model returned done before executing any action"}
         # A hallucinated label is the main failure mode of a small model.
-        # Every click target must exist in the state we just sent it.
+        # Every click target must resolve on the current screen (with semantic fallback).
         if action == "click":
-            element = self._find(state, [str(reply.get("target") or "")])
+            element = self._find(state, [str(reply.get("target") or "")], allow_semantic=True)
             if element is None:
                 return {"action": "stuck",
                         "reason": f"model proposed a label that is not on screen: "
@@ -1235,7 +1303,7 @@ class Brain:
         elif action == "type":
             tgt = str(reply.get("target") or "").strip()
             if tgt:
-                element = self._find(state, [tgt])
+                element = self._find(state, [tgt], allow_semantic=True)
                 if element is not None:
                     reply["element_id"] = element["id"]
                     reply["into"] = element.get("n") or element.get("x")
@@ -1244,9 +1312,32 @@ class Brain:
         return reply
 
     # -- acting -----------------------------------------------------------
+    def _wait_gaze_settle(self, timeout_s: float = 1.4, quiet_s: float = 0.25) -> None:
+        """Watch continuous 30 FPS gaze diff stream until screen animation/dropdown settles."""
+        t0 = time.time()
+        try:
+            from . import gaze as gaze_mod
+            gz = gaze_mod.shared()
+            if not gz.running():
+                time.sleep(min(0.4, timeout_s))
+                return
+            gz.touch(max(3.0, timeout_s + 1.0))
+            deadline = t0 + max(0.2, timeout_s)
+            min_wait = t0 + 0.18
+            while time.time() < deadline:
+                now = time.time()
+                quiet = now - getattr(gz, "_last_change", 0.0)
+                if now >= min_wait and quiet >= quiet_s:
+                    return
+                time.sleep(0.05)
+        except Exception:
+            time.sleep(min(0.35, timeout_s))
+
     def _act(self, decision: dict, state: dict) -> dict:
         action = decision["action"]
         try:
+            if action == "write_and_select":
+                return self._write_and_select(decision.get("spec") or {}, state)
             if action == "click":
                 return self._click(decision, state)
             if action == "type":
@@ -1631,34 +1722,146 @@ class Brain:
             if best:
                 el["n"] = f"{role_prefix[role]} {best}"[:48]
 
-    def _find(self, state: dict, labels) -> dict | None:
-        """Best element for a label list, in preference order.
+    def _write_and_select(self, spec: dict, state: dict) -> dict:
+        """Type each query into search/combobox, watch Gaze frames until options appear, click matches."""
+        items = [str(x).strip() for x in (spec.get("items") or []) if str(x).strip()]
+        if not items:
+            return {"ok": False, "tool": "write_and_select", "error": "no items to select"}
+        into = str(spec.get("into") or "").strip()
+        max_per_item = int(spec.get("max_per_item") or 5)
+        wants_save = bool(spec.get("save"))
 
-        Exact normalised match wins, then a contained match, and among ties
-        the accessible node beats OCR (it can be invoked) and the smaller box
-        beats the container (clicking the wrapper of a button often does
-        nothing).
-        """
+        def _find_search_input(st: dict) -> dict | None:
+            els = st.get("elements") or []
+            cand = []
+            for e in els:
+                role = (e.get("r") or "").lower()
+                lbl = _norm(e.get("n") or e.get("x") or e.get("v") or "")
+                by = (e.get("b") or [0, 0, 0, 0])[1]
+                if by < 120:
+                    continue
+                if role in ("entry", "combo box") and "address" not in lbl and "search with google" not in lbl:
+                    cand.append((0 if "focused" in (e.get("st") or ()) else 1, e))
+                elif lbl.startswith(("q ", "q")) or "select one or more" in lbl or "type " in lbl or "items selected" in lbl:
+                    cand.append((2, e))
+            if cand:
+                cand.sort(key=lambda t: t[0])
+                return cand[0][1]
+            return self._find(st, [into] if into else ["search", "items selected", "select one or more", "skills"], allow_semantic=True)
+
+        # Ensure combobox/search bar is open before iterating items.
+        search_el = _find_search_input(state)
+        if search_el is not None:
+            self._tool("click_element", {"element_id": search_el["id"], "report": False})
+            self._wait_gaze_settle(timeout_s=0.45)
+            cur = self.observe(detect=True)
+            opened = _find_search_input(cur)
+            if opened is None or opened.get("id") == search_el.get("id"):
+                # Accessible React multiselect toggles sometimes need Space when focused.
+                if "selected" in _norm(search_el.get("n") or search_el.get("x") or ""):
+                    self._tool("key", {"combo": "space", "report": False})
+                    self._wait_gaze_settle(timeout_s=0.5)
+                    cur = self.observe(detect=True)
+        else:
+            cur = state
+
+        selected_total = 0
+        chosen_labels: list[str] = []
+        for item in items:
+            s_el = _find_search_input(cur)
+            s_y = (s_el.get("b") or [0, 220, 0, 0])[1] if s_el else 220
+            if s_el is not None:
+                self._tool("click_element", {"element_id": s_el["id"], "report": False})
+            self._tool("key", {"combo": "ctrl+a", "report": False})
+            self._tool("key", {"combo": "BackSpace", "report": False})
+            self._tool("type_text", {"text": item, "report": False})
+            self._wait_gaze_settle(timeout_s=1.5, quiet_s=0.3)
+            cur = self.observe(detect=True)
+
+            toks = [w for w in re.findall(r"[a-z0-9]+", item.lower()) if len(w) >= 2]
+            matches: list[dict] = []
+            for el in cur.get("elements") or []:
+                lbl = (el.get("n") or el.get("x") or "").strip()
+                low = lbl.lower()
+                eb = el.get("b") or [0, 0, 0, 0]
+                if not lbl or eb[1] <= s_y + 12 or eb[1] >= 940:
+                    continue
+                if low.startswith(("q ", "select ")) or low in ("cancel", "save", "education"):
+                    continue
+                role = (el.get("r") or "").lower()
+                is_option = (
+                    role in ("check box", "list item", "menu item", "option", "toggle button", "push button")
+                    or bool(re.match(r"^[\{\[\(\|_]+", low))
+                    or el.get("k") == "a"
+                    or eb[1] > s_y + 20
+                )
+                if is_option and toks and any(t in low for t in toks):
+                    matches.append(el)
+            matches.sort(key=lambda e: (e.get("b") or [0, 0])[1])
+            for opt in matches[:max_per_item]:
+                lbl = (opt.get("n") or opt.get("x") or opt["id"]).strip()
+                out = self._tool("click_element", {"element_id": opt["id"], "report": False})
+                if isinstance(out, dict) and out.get("ok"):
+                    selected_total += 1
+                    chosen_labels.append(lbl[:40])
+                    time.sleep(0.12)
+
+        if wants_save:
+            cur = self.observe(detect=True)
+            save_el = self._find(cur, ["save", "save changes", "done"], allow_semantic=True)
+            if save_el is not None:
+                self._tool("click_element", {"element_id": save_el["id"], "report": False})
+                self._wait_gaze_settle(timeout_s=0.7)
+
+        return {
+            "ok": selected_total > 0,
+            "tool": "write_and_select",
+            "args": {"items": items, "selected": chosen_labels, "count": selected_total},
+            "error": None if selected_total > 0 else f"no matching options appeared for {items}",
+        }
+
+    def _find(self, state: dict, labels, allow_semantic: bool = False) -> dict | None:
+        """Best element for a label list, with fuzzy OCR repair and optional semantic synonyms."""
         elements = state.get("elements") or []
-        for label in labels:
-            want = " ".join(str(label or "").lower().split())
-            if not want:
-                continue
-            exact = [e for e in elements
-                     if _norm(e.get("n") or e.get("x") or e.get("v")) == want]
-            if exact:
-                return _prefer(exact)
-            wb_pat = re.compile(rf"\b{re.escape(want)}\b")
-            word_hits = [e for e in elements
-                         if wb_pat.search(_norm(e.get("n") or e.get("x") or e.get("v")))]
-            if word_hits:
-                return _prefer(word_hits)
-            # Short single words like "follow" must not match unrelated words ("followers")
-            if len(want) >= 5 and " " in want:
-                loose = [e for e in elements
-                         if want in _norm(e.get("n") or e.get("x") or e.get("v"))]
-                if loose:
-                    return _prefer(loose)
+        label_list = [str(l or "") for l in (labels or []) if str(l or "").strip()]
+        if allow_semantic:
+            # Prefer exact & direct hits first, then semantic synonym alternatives.
+            pass_groups = [label_list, _expand_semantic_terms(label_list)]
+        else:
+            pass_groups = [label_list]
+
+        for group_idx, group in enumerate(pass_groups):
+            for label in group:
+                want = " ".join(str(label or "").lower().split())
+                if not want:
+                    continue
+                exact = [e for e in elements
+                         if _norm(e.get("n") or e.get("x") or e.get("v")) == want]
+                if exact:
+                    return _prefer(exact)
+                wb_pat = re.compile(rf"\b{re.escape(want)}\b")
+                word_hits = [e for e in elements
+                             if wb_pat.search(_norm(e.get("n") or e.get("x") or e.get("v")))]
+                if word_hits:
+                    if group_idx > 0:
+                        btn_hits = [e for e in word_hits if uistate.is_button(e) or uistate.is_clickable(e)]
+                        if btn_hits:
+                            return _prefer(btn_hits)
+                    return _prefer(word_hits)
+                if len(want) >= 5 and " " in want:
+                    loose = [e for e in elements
+                             if want in _norm(e.get("n") or e.get("x") or e.get("v"))]
+                    if loose:
+                        return _prefer(loose)
+                # OCR typo repair (e.g. Experlence vs Experience, Appllcation vs Application)
+                if len(want) >= 5 and group_idx == 0:
+                    fuzzy = []
+                    for e in elements:
+                        txt = _norm(e.get("n") or e.get("x") or e.get("v"))
+                        if txt and difflib.SequenceMatcher(None, want, txt[:len(want) + 6]).ratio() >= 0.80:
+                            fuzzy.append(e)
+                    if fuzzy:
+                        return _prefer(fuzzy)
         return None
 
     def _find_spec(self, state: dict, spec: dict) -> dict | None:
@@ -1747,7 +1950,7 @@ class Brain:
                 scored.append((-score, ctrl_rank * 100_000_000 + accessible * 10_000_000 + area, el))
 
         if not scored:
-            return self._find(state, terms) if terms else None
+            return self._find(state, terms, allow_semantic=True) if terms else None
         scored.sort(key=lambda item: (item[0], item[1]))
         return scored[0][2]
 

@@ -48,9 +48,9 @@ def _locked(fn):
 
     return wrapper
 
-_MAX_NODES = 600
-_MAX_DEPTH = 12
-_BUDGET_S = 0.8
+_MAX_NODES = 900
+_MAX_DEPTH = 28
+_BUDGET_S = 1.2
 
 # Roles that carry no information for an agent: containers whose children
 # are the real content, and leaf decorations that are never actionable.
@@ -341,6 +341,10 @@ def _walk(obj, depth: int, out: list[dict], native_w: int, native_h: int,
         except Exception:
             name = ""
         box = _box(child, native_w, native_h)
+        if box is not None and role not in ("frame", "document web", "document frame", "panel", "scroll pane", "section", "grouping"):
+            bx, by, bw, bh = box
+            if by > 1060 or by + bh < -40 or bx > 1060 or bx + bw < -40:
+                continue
         acts = _actions(child)
         states = _states(child)
         value = _value(child)

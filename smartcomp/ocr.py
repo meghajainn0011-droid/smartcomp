@@ -129,16 +129,27 @@ class Ocr:
         # clean cases the plain pass already handles.
         failed = [line for line in lines if line.conf < gate]
         dark_empty = (not lines) and float(gray.mean()) < 115.0
-        if not failed and not dark_empty:
-            return passed
-        if gray.shape[0] * gray.shape[1] > config.OCR_ALT_PASS_MAX_PIXELS and failed:
-            alt_ok = self._strip_rescue(gray, failed, gate)
+        if failed or dark_empty:
+            if gray.shape[0] * gray.shape[1] > config.OCR_ALT_PASS_MAX_PIXELS and failed:
+                alt_ok = self._strip_rescue(gray, failed, gate)
+            else:
+                scale = 2.0 if gray.shape[0] * gray.shape[1] <= config.OCR_ALT_PASS_MAX_PIXELS else 1.0
+                big = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1.0 else gray
+                _, bw = cv2.threshold(255 - big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                alt = self._tesseract_words(bw, scale)
+                alt_ok = [a for a in alt if a.conf >= gate]
         else:
-            scale = 2.0 if gray.shape[0] * gray.shape[1] <= config.OCR_ALT_PASS_MAX_PIXELS else 1.0
-            big = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1.0 else gray
-            _, bw = cv2.threshold(255 - big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            alt = self._tesseract_words(bw, scale)
-            alt_ok = [a for a in alt if a.conf >= gate]
+            alt_ok = []
+
+        # Colored UI pills (Amazon orange #ff6200, LinkedIn blue #0a66c2, CTA greens)
+        # collapse white-on-color text into faint gray under single-pass luma OCR;
+        # extract bright text inside saturated pill regions into crisp black-on-white strips.
+        if crop_bgr.ndim == 3 and crop_bgr.shape[2] >= 3:
+            pill_lines = self._colored_pill_rescue(crop_bgr, gate, passed + alt_ok)
+            if pill_lines:
+                alt_ok.extend(pill_lines)
+        if not alt_ok:
+            return passed
 
         def overlaps(a: TextLine, b: TextLine) -> float:
             x1, y1 = max(a.x, b.x), max(a.y, b.y)
@@ -196,6 +207,62 @@ class Ocr:
                 if any(a.text == s.text and abs(a.x - s.x) < 8 and abs(a.y - s.y) < 8
                        for s in seen):
                     continue  # two failed fragments can share one strip row
+                seen.append(a)
+        return seen
+
+    def _colored_pill_rescue(self, crop_bgr: np.ndarray, gate: float,
+                             existing: list[TextLine]) -> list[TextLine]:
+        """Recover white/bright text inside saturated colored buttons (orange/blue/green pills)."""
+        hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+        sat_mask = ((hsv[:, :, 1] >= 85) & (hsv[:, :, 2] >= 90)).astype(np.uint8) * 255
+        if int(np.count_nonzero(sat_mask)) < 400:
+            return []
+        kernel = np.ones((3, 9), np.uint8)
+        closed = cv2.morphologyEx(sat_mask, cv2.MORPH_CLOSE, kernel)
+        n_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        H, W = crop_bgr.shape[:2]
+        scale = config.OCR_SCALE
+        strips: list[tuple[int, int, np.ndarray]] = []
+        candidates: list[tuple[int, int, int, int, int]] = []
+        for idx in range(1, n_labels):
+            rx, ry, rw, rh, area = (int(stats[idx, i]) for i in range(5))
+            if rw < 28 or rh < 14 or rw > int(W * 0.65) or rh > 130 or area < 400:
+                continue
+            # Skip pills already read cleanly by the main OCR pass.
+            rx_s, ry_s = rx / scale if False else rx, ry
+            already = any(
+                e.x < rx + rw and e.x + e.w > rx and e.y < ry + rh and e.y + e.h > ry and e.conf >= 70.0
+                for e in existing
+            )
+            if not already:
+                candidates.append((area, rx, ry, rw, rh))
+        candidates.sort(key=lambda t: t[0], reverse=True)
+        for _, rx, ry, rw, rh in candidates[:12]:
+            x0, y0 = max(0, rx + 2), max(0, ry + 2)
+            x1, y1 = min(W, rx + rw - 2), min(H, ry + rh - 2)
+            if x1 - x0 < 16 or y1 - y0 < 10:
+                continue
+            roi = crop_bgr[y0:y1, x0:x1]
+            roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            hi = roi.max(axis=2)
+            med_hi = float(np.median(hi))
+            med_gray = float(np.median(roi_gray))
+            if med_gray >= 200.0:
+                continue
+            fg = (hi >= max(170, int(med_hi) + 32)) | (roi_gray >= max(165, int(med_gray) + 30))
+            if int(np.count_nonzero(fg)) < 12:
+                continue
+            mask = np.where(fg, np.uint8(0), np.uint8(255))
+            big = cv2.resize(mask, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            _, bw = cv2.threshold(big, 128, 255, cv2.THRESH_BINARY)
+            strips.append((int(x0 * scale), int(y0 * scale), bw))
+        if not strips:
+            return []
+        seen: list[TextLine] = []
+        for i in range(0, len(strips), config.OCR_STRIP_BATCH):
+            for a in self._rescue_batch(strips[i : i + config.OCR_STRIP_BATCH], gate, scale):
+                if any(a.text == s.text and abs(a.x - s.x) < 8 and abs(a.y - s.y) < 8 for s in seen):
+                    continue
                 seen.append(a)
         return seen
 
