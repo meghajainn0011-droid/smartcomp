@@ -245,6 +245,47 @@ class TestSpecCompliance(unittest.TestCase):
             self.assertIsNone(b._find(state_no_btn, ["Follow"]))
             self.assertIsNone(b._find_spec(state_no_btn, flows_mod._parse_click_spec("Follow")))
 
+    def test_conditional_if_else_and_checkbox_enrichment(self):
+        from smartcomp import flows as flows_mod, memory as memory_mod, weights as weights_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = memory_mod.Memory(path=Path(tmp) / "m.db")
+            b = brain.Brain({}, mem, mock.Mock(), None, events.Bus())
+            b.weights = weights_mod.Weights(path=Path(tmp) / "w.json")
+            fused = [
+                {"id": "c1", "k": "a", "r": "check box", "n": "", "b": [220, 340, 14, 14]},
+                {"id": "t1", "k": "a", "r": "link", "n": "Data Analyst", "b": [250, 336, 90, 22]},
+            ]
+            b._enrich_unnamed_controls(fused)
+            self.assertEqual(fused[0]["n"], "checkbox Data Analyst")
+
+            goal = "if Accept all appears click Accept all else click Save; click checkbox Data Analyst; read screen"
+            flow = flows_mod.pipeline_for(goal, brain.parse_intent(goal))
+            self.assertIsNotNone(flow)
+            self.assertEqual(len(flow["milestones"]), 3)
+            self.assertTrue(flow["milestones"][0].get("if"))
+            self.assertEqual(flow["milestones"][0]["else"][0], "click_spec")
+
+    def test_llm_suppresses_footer_social_and_recent_repeat(self):
+        from smartcomp import memory as memory_mod, weights as weights_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = memory_mod.Memory(path=Path(tmp) / "m.db")
+            b = brain.Brain({}, mem, mock.Mock(), None, events.Bus())
+            b.weights = weights_mod.Weights(path=Path(tmp) / "w.json")
+            b.llm = mock.Mock()
+            b.llm.available.return_value = True
+            b.llm.choose.return_value = {"action": "click", "target": "Apply"}
+            elements = [
+                {"id": "f_soc", "k": "a", "r": "link", "n": "Follow Naukri.com on Facebook", "b": [200, 910, 120, 14]},
+                {"id": "btn", "k": "a", "r": "button", "n": "Apply", "b": [740, 140, 60, 28]},
+            ]
+            task = brain.Task("click Apply on Naukri", brain.parse_intent("click Apply on Naukri"))
+            dec = b._llm_decision(task, {"elements": elements}, [], 0, ["click Follow Naukri.com on Facebook -> ok"])
+            self.assertEqual(dec["element_id"], "btn")
+            sent_labels = b.llm.choose.call_args[0][2]
+            self.assertNotIn("Follow Naukri.com on Facebook", sent_labels)
+
 
 
 

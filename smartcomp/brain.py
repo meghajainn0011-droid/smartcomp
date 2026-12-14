@@ -377,6 +377,7 @@ class Brain:
                     continue
                 (ocr if el.get("k") == "t" else icons).append(el)
         fused, fstats = uistate.fuse(nodes, ocr, icons)
+        self._enrich_unnamed_controls(fused)
         popups = self._popups_from_bus()
         frame_bgr = None
         frame_gray = None
@@ -718,6 +719,20 @@ class Brain:
                 decision = self._decision_from_step(learned[step_no], state, intent)
             if decision is None and milestones and milestone_index < len(milestones):
                 ms = milestones[milestone_index]
+                if ms.get("if"):
+                    cond_terms = ms["if"]
+                    popup_txt = " ".join(str(p.get("title") or "") for p in (state.get("popups") or [])).lower()
+                    cond_hit = (
+                        any(t.lower() in popup_txt for t in cond_terms)
+                        or self._find(state, cond_terms) is not None
+                    )
+                    if not cond_hit:
+                        if ms.get("else"):
+                            ms = {"name": ms.get("name"), "do": ms["else"], "until": ms.get("until")}
+                        else:
+                            milestone_index += 1
+                            stalls = 0
+                            continue
                 # Guidance supplied via guide() takes priority over retrying the failing spec.
                 if guidance_notes and (ms.get("do") or (None,))[0] in ("click_spec", "click", "upload_smart"):
                     decision = self._guidance_decision(guidance_notes[-1], state)
@@ -981,6 +996,8 @@ class Brain:
             return {"action": "scroll", "direction": str(target or "down")}
         if kind == "key":
             return {"action": "key", "combo": str(target or "Return")}
+        if kind == "read":
+            return {"action": "done", "summary": str(target or "verified final screen")}
         return None
 
     def _guidance_decision(self, guidance: str, state: dict) -> dict | None:
@@ -1131,7 +1148,9 @@ class Brain:
             "meta", "about", "blog", "jobs", "api", "privacy", "terms",
             "locations", "popular", "instagram lite", "meta ai", "muse",
             "threads", "contact uploading & non-users", "meta verified",
-            "switch display language",
+            "switch display language", "privacy policy", "cookie policy",
+            "follow naukri.com on facebook", "follow naukri.com on",
+            "fraudsters", "never pay anyone",
         })
         _CHROME_NOISE = frozenset({
             "search with google or enter address",
@@ -1139,6 +1158,11 @@ class Brain:
             "firefox view",
             "from",
         })
+        recently_clicked = {
+            h.split("click ", 1)[1].split(" ->", 1)[0].strip().lower()
+            for h in history[-4:]
+            if h.startswith("click ")
+        }
         ranked_els: list[tuple[int, dict]] = []
         for el in state.get("elements") or []:
             role = (el.get("r") or "").lower()
@@ -1151,10 +1175,16 @@ class Brain:
             t_low = text.lower()
             if not wants_chrome and t_low in _CHROME_NOISE:
                 continue
-            is_footer = (t_low in _FOOTER_NOISE) or (by >= 940 and role == "link")
+            if t_low in recently_clicked and "toggle" not in goal_low:
+                continue
+            is_footer = (
+                t_low in _FOOTER_NOISE
+                or t_low.startswith(("follow naukri", "follow us on"))
+                or (by >= 880 and role == "link")
+            )
             pri = (
                 3 if is_footer
-                else 0 if (uistate.is_button(el) or "editable" in (el.get("st") or ()) or role in ("entry", "combo box"))
+                else 0 if (uistate.is_button(el) or "editable" in (el.get("st") or ()) or role in ("entry", "combo box", "check box", "radio button"))
                 else 1 if (uistate.is_clickable(el) and by >= 120)
                 else 2
             )
@@ -1561,6 +1591,45 @@ class Brain:
         if kind in ("no_caption", "always"):
             return True
         return True
+
+    def _enrich_unnamed_controls(self, fused: list[dict]) -> None:
+        """Label empty checkboxes/radios/inputs from nearest same-row text so flows & SmolLM2 see them."""
+        role_prefix = {
+            "check box": "checkbox",
+            "radio button": "radio",
+            "entry": "input",
+            "combo box": "select",
+            "switch": "toggle",
+            "toggle button": "toggle",
+        }
+        named = [
+            e for e in fused
+            if (e.get("n") or e.get("x") or "").strip() and len(e.get("b") or []) == 4
+        ]
+        for el in fused:
+            role = (el.get("r") or "").lower()
+            if role not in role_prefix or (el.get("n") or el.get("x") or "").strip():
+                continue
+            eb = el.get("b") or []
+            if len(eb) != 4:
+                continue
+            ex, ey = eb[0] + eb[2] // 2, eb[1] + eb[3] // 2
+            best = None
+            best_score = 10**9
+            for cand in named:
+                cb = cand["b"]
+                cx, cy = cb[0] + cb[2] // 2, cb[1] + cb[3] // 2
+                dy = abs(cy - ey)
+                if dy > 48:
+                    continue
+                dx = cb[0] - ex
+                # Same-row text to the right wins strongly over distant labels.
+                dist = dy * 4 + (abs(dx) if dx >= -25 else abs(dx) + 250)
+                if dist < best_score:
+                    best_score = dist
+                    best = str(cand.get("n") or cand.get("x") or "").strip()
+            if best:
+                el["n"] = f"{role_prefix[role]} {best}"[:48]
 
     def _find(self, state: dict, labels) -> dict | None:
         """Best element for a label list, in preference order.
